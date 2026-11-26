@@ -2396,7 +2396,7 @@ class MoEDynamicKernelBackend:
                     Int32(a_input.shape[1]) // Int32(128),
                     gate_tile_cnt,
                     Int32(b_w13.shape[0]) // Int32(128),
-                    max_active_clusters,
+                    frontend_clusters,
                     stream,
                 )
             else:
@@ -2418,7 +2418,7 @@ class MoEDynamicKernelBackend:
                     Int32(a_input.shape[1]) // Int32(128),
                     gate_tile_cnt,
                     Int32(b_w13.shape[0]) // Int32(256),
-                    max_active_clusters,
+                    frontend_clusters,
                     stream,
                 )
         if cutlass.const_expr(self.external_materialized_fc2):
@@ -2436,7 +2436,7 @@ class MoEDynamicKernelBackend:
                     down_alpha,
                     gate_tile_cnt,
                     Int32(b_down.shape[0]) // Int32(128),
-                    max_active_clusters,
+                    frontend_clusters,
                     stream,
                 )
             else:
@@ -2455,7 +2455,7 @@ class MoEDynamicKernelBackend:
                     trellis_lut,
                     gate_tile_cnt,
                     Int32(b_down.shape[0]) // Int32(256),
-                    max_active_clusters,
+                    frontend_clusters,
                     Int32(0),
                     stream,
                 )
