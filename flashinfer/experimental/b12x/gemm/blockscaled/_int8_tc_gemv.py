@@ -557,52 +557,90 @@ class Int8Block32MultiRowTCGemvKernel:
                     sa, sb = nsa, nsb
         else:
             row_a0 = cutlass.min(first_n + group, Int32(self.n - 1))
-            row_b0 = cutlass.min(first_n + group + 8, Int32(self.n - 1))
-            row_a1 = cutlass.min(first_n + 16 + group, Int32(self.n - 1))
-            row_b1 = cutlass.min(first_n + 16 + group + 8, Int32(self.n - 1))
             w_row_a0 = w_base + Int64(row_a0) * Int64(self.k)
-            w_row_b0 = w_base + Int64(row_b0) * Int64(self.k)
-            w_row_a1 = w_base + Int64(row_a1) * Int64(self.k)
-            w_row_b1 = w_base + Int64(row_b1) * Int64(self.k)
             s_row_a0 = s_base + Int64(row_a0) * s_row_bytes
-            s_row_b0 = s_base + Int64(row_b0) * s_row_bytes
-            s_row_a1 = s_base + Int64(row_a1) * s_row_bytes
-            s_row_b1 = s_base + Int64(row_b1) * s_row_bytes
-            x_buf = cute.make_rmem_tensor((self.max_m_tiles, 4), Uint32)
-            for step in cutlass.range_constexpr(self.chunks_per_warp):
+            if cutlass.const_expr(self.n % 32 == 0):
+                w_off_b0 = Int64(8 * self.k)
+                w_off_a1 = Int64(16 * self.k)
+                w_off_b1 = Int64(24 * self.k)
+                s_off_b0 = Int64(8) * s_row_bytes
+                s_off_a1 = Int64(16) * s_row_bytes
+                s_off_b1 = Int64(24) * s_row_bytes
+                w_row_b0 = w_row_a0
+                w_row_a1 = w_row_a0
+                w_row_b1 = w_row_a0
+                s_row_b0 = s_row_a0
+                s_row_a1 = s_row_a0
+                s_row_b1 = s_row_a0
+            else:
+                row_b0 = cutlass.min(first_n + group + 8, Int32(self.n - 1))
+                row_a1 = cutlass.min(first_n + 16 + group, Int32(self.n - 1))
+                row_b1 = cutlass.min(first_n + 16 + group + 8, Int32(self.n - 1))
+                w_row_b0 = w_base + Int64(row_b0) * Int64(self.k)
+                w_row_a1 = w_base + Int64(row_a1) * Int64(self.k)
+                w_row_b1 = w_base + Int64(row_b1) * Int64(self.k)
+                s_row_b0 = s_base + Int64(row_b0) * s_row_bytes
+                s_row_a1 = s_base + Int64(row_a1) * s_row_bytes
+                s_row_b1 = s_base + Int64(row_b1) * s_row_bytes
+                w_off_b0 = Int64(0)
+                w_off_a1 = Int64(0)
+                w_off_b1 = Int64(0)
+                s_off_b0 = Int64(0)
+                s_off_a1 = Int64(0)
+                s_off_b1 = Int64(0)
+            # Zero-extra-register ping-pong 2-stage software pipelining:
+            # preload both N-tiles for step 0, then reload N-tile 0 immediately
+            # after its MMAs so its LDG.E.EF.128 overlaps N-tile 1's compute,
+            # and reload N-tile 1 immediately after its MMAs so its loads
+            # overlap the next step's N-tile 0 compute.
+            chunk0 = split_chunk_base + warp
+            k_col0 = chunk0 * Int32(64) + quad * Int32(16)
+            g0 = chunk0 * Int32(2) + (quad >> Int32(1))
+            w_off0 = Int64(k_col0)
+            s_off0 = Int64(g0) * Int64(2)
+            pa0, pa1, pa2, pa3 = _ld_global_cs_v4_u32(w_row_a0 + w_off0)
+            pb0, pb1, pb2, pb3 = _ld_global_cs_v4_u32(
+                (w_row_a0 + w_off0 + w_off_b0)
+                if cutlass.const_expr(self.n % 32 == 0)
+                else (w_row_b0 + w_off0)
+            )
+            pc0, pc1, pc2, pc3 = _ld_global_cs_v4_u32(
+                (w_row_a0 + w_off0 + w_off_a1)
+                if cutlass.const_expr(self.n % 32 == 0)
+                else (w_row_a1 + w_off0)
+            )
+            pd0, pd1, pd2, pd3 = _ld_global_cs_v4_u32(
+                (w_row_a0 + w_off0 + w_off_b1)
+                if cutlass.const_expr(self.n % 32 == 0)
+                else (w_row_b1 + w_off0)
+            )
+            sa0 = _ld_global_nc_bf16_broadcast_x2(s_row_a0 + s_off0)
+            sb0 = _ld_global_nc_bf16_broadcast_x2(
+                (s_row_a0 + s_off0 + s_off_b0)
+                if cutlass.const_expr(self.n % 32 == 0)
+                else (s_row_b0 + s_off0)
+            )
+            sa1 = _ld_global_nc_bf16_broadcast_x2(
+                (s_row_a0 + s_off0 + s_off_a1)
+                if cutlass.const_expr(self.n % 32 == 0)
+                else (s_row_a1 + s_off0)
+            )
+            sb1 = _ld_global_nc_bf16_broadcast_x2(
+                (s_row_a0 + s_off0 + s_off_b1)
+                if cutlass.const_expr(self.n % 32 == 0)
+                else (s_row_b1 + s_off0)
+            )
+            for step in range(self.chunks_per_warp):
                 chunk = split_chunk_base + Int32(step * self.warps) + warp
                 k_col = chunk * Int32(64) + quad * Int32(16)
-                g = chunk * Int32(2) + (quad >> Int32(1))
-                w_off = Int64(k_col)
-                s_off = Int64(g) * Int64(2)
                 x_off = Int64(k_col) * Int64(2)
-                pa0, pa1, pa2, pa3 = _ld_global_cs_v4_u32(w_row_a0 + w_off)
-                pb0, pb1, pb2, pb3 = _ld_global_cs_v4_u32(w_row_b0 + w_off)
-                pc0, pc1, pc2, pc3 = _ld_global_cs_v4_u32(w_row_a1 + w_off)
-                pd0, pd1, pd2, pd3 = _ld_global_cs_v4_u32(w_row_b1 + w_off)
-                sa0 = _ld_global_nc_bf16_broadcast_x2(s_row_a0 + s_off)
-                sb0 = _ld_global_nc_bf16_broadcast_x2(s_row_b0 + s_off)
-                sa1 = _ld_global_nc_bf16_broadcast_x2(s_row_a1 + s_off)
-                sb1 = _ld_global_nc_bf16_broadcast_x2(s_row_b1 + s_off)
+                has_next = step + Int32(1) < Int32(self.chunks_per_warp)
+                next_w_off = Int64(k_col + Int32(self.warps * 64))
+                next_s_off = Int64(
+                    (chunk + Int32(self.warps)) * Int32(2) + (quad >> Int32(1))
+                ) * Int64(2)
+                # Phase A: N-tile 0 (both K halves), reading L1-resident x, then prefetch next step's N-tile 0.
                 for half in cutlass.range_constexpr(2):
-                    h_off = x_off + Int64(half * 16)
-                    for mt in cutlass.range_constexpr(self.max_m_tiles):
-                        token = cutlass.min(Int32(mt * 8) + group, rows - 1)
-                        px = x_base + Int64(token) * (x_stride_elems * Int64(2)) + h_off
-                        x0 = Uint32(0)
-                        x1 = Uint32(0)
-                        x2 = Uint32(0)
-                        x3 = Uint32(0)
-                        if cutlass.const_expr(
-                            self.in_features == self.k
-                        ) or k_col < Int32(self.in_features):
-                            x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
-                        x_buf[mt, 0], x_buf[mt, 1], x_buf[mt, 2], x_buf[mt, 3] = (
-                            x0,
-                            x1,
-                            x2,
-                            x3,
-                        )
                     wa0, wa1 = _s8x4_scaled_to_bf16x2x2_sm120(
                         pa0 if cutlass.const_expr(half == 0) else pa2, sa0
                     )
@@ -615,7 +653,22 @@ class Int8Block32MultiRowTCGemvKernel:
                     wb2, wb3 = _s8x4_scaled_to_bf16x2x2_sm120(
                         pb1 if cutlass.const_expr(half == 0) else pb3, sb0
                     )
+                    h_off = x_off + Int64(half * 16)
                     for mt in cutlass.range_constexpr(self.max_m_tiles):
+                        token = cutlass.min(Int32(mt * 8) + group, rows - 1)
+                        px = (
+                            x_base
+                            + Int64(token) * (x_stride_elems * Int64(2))
+                            + h_off
+                        )
+                        x0 = Uint32(0)
+                        x1 = Uint32(0)
+                        x2 = Uint32(0)
+                        x3 = Uint32(0)
+                        if cutlass.const_expr(
+                            self.in_features == self.k
+                        ) or k_col < Int32(self.in_features):
+                            x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
                         a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
                             acc[0, mt, 0],
                             acc[0, mt, 1],
@@ -625,27 +678,33 @@ class Int8Block32MultiRowTCGemvKernel:
                             wb0,
                             wa1,
                             wb1,
-                            x_buf[mt, 0],
-                            x_buf[mt, 1],
+                            x0,
+                            x1,
                         )
                         a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
-                            a0,
-                            a1,
-                            a2,
-                            a3,
-                            wa2,
-                            wb2,
-                            wa3,
-                            wb3,
-                            x_buf[mt, 2],
-                            x_buf[mt, 3],
+                            a0, a1, a2, a3, wa2, wb2, wa3, wb3, x2, x3
                         )
-                        acc[0, mt, 0], acc[0, mt, 1], acc[0, mt, 2], acc[0, mt, 3] = (
-                            a0,
-                            a1,
-                            a2,
-                            a3,
-                        )
+                        (
+                            acc[0, mt, 0],
+                            acc[0, mt, 1],
+                            acc[0, mt, 2],
+                            acc[0, mt, 3],
+                        ) = (a0, a1, a2, a3)
+                if has_next:
+                    pa0, pa1, pa2, pa3 = _ld_global_cs_v4_u32(w_row_a0 + next_w_off)
+                    pb0, pb1, pb2, pb3 = _ld_global_cs_v4_u32(
+                        (w_row_a0 + next_w_off + w_off_b0)
+                        if cutlass.const_expr(self.n % 32 == 0)
+                        else (w_row_b0 + next_w_off)
+                    )
+                    sa0 = _ld_global_nc_bf16_broadcast_x2(s_row_a0 + next_s_off)
+                    sb0 = _ld_global_nc_bf16_broadcast_x2(
+                        (s_row_a0 + next_s_off + s_off_b0)
+                        if cutlass.const_expr(self.n % 32 == 0)
+                        else (s_row_b0 + next_s_off)
+                    )
+                # Phase B: N-tile 1 (both K halves), overlapping N-tile 0's loads, then prefetch next step's N-tile 1.
+                for half in cutlass.range_constexpr(2):
                     wc0, wc1 = _s8x4_scaled_to_bf16x2x2_sm120(
                         pc0 if cutlass.const_expr(half == 0) else pc2, sa1
                     )
@@ -658,7 +717,22 @@ class Int8Block32MultiRowTCGemvKernel:
                     wd2, wd3 = _s8x4_scaled_to_bf16x2x2_sm120(
                         pd1 if cutlass.const_expr(half == 0) else pd3, sb1
                     )
+                    h_off = x_off + Int64(half * 16)
                     for mt in cutlass.range_constexpr(self.max_m_tiles):
+                        token = cutlass.min(Int32(mt * 8) + group, rows - 1)
+                        px = (
+                            x_base
+                            + Int64(token) * (x_stride_elems * Int64(2))
+                            + h_off
+                        )
+                        x0 = Uint32(0)
+                        x1 = Uint32(0)
+                        x2 = Uint32(0)
+                        x3 = Uint32(0)
+                        if cutlass.const_expr(
+                            self.in_features == self.k
+                        ) or k_col < Int32(self.in_features):
+                            x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
                         a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
                             acc[1, mt, 0],
                             acc[1, mt, 1],
@@ -668,27 +742,39 @@ class Int8Block32MultiRowTCGemvKernel:
                             wd0,
                             wc1,
                             wd1,
-                            x_buf[mt, 0],
-                            x_buf[mt, 1],
+                            x0,
+                            x1,
                         )
                         a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
-                            a0,
-                            a1,
-                            a2,
-                            a3,
-                            wc2,
-                            wd2,
-                            wc3,
-                            wd3,
-                            x_buf[mt, 2],
-                            x_buf[mt, 3],
+                            a0, a1, a2, a3, wc2, wd2, wc3, wd3, x2, x3
                         )
-                        acc[1, mt, 0], acc[1, mt, 1], acc[1, mt, 2], acc[1, mt, 3] = (
-                            a0,
-                            a1,
-                            a2,
-                            a3,
-                        )
+                        (
+                            acc[1, mt, 0],
+                            acc[1, mt, 1],
+                            acc[1, mt, 2],
+                            acc[1, mt, 3],
+                        ) = (a0, a1, a2, a3)
+                if has_next:
+                    pc0, pc1, pc2, pc3 = _ld_global_cs_v4_u32(
+                        (w_row_a0 + next_w_off + w_off_a1)
+                        if cutlass.const_expr(self.n % 32 == 0)
+                        else (w_row_a1 + next_w_off)
+                    )
+                    pd0, pd1, pd2, pd3 = _ld_global_cs_v4_u32(
+                        (w_row_a0 + next_w_off + w_off_b1)
+                        if cutlass.const_expr(self.n % 32 == 0)
+                        else (w_row_b1 + next_w_off)
+                    )
+                    sa1 = _ld_global_nc_bf16_broadcast_x2(
+                        (s_row_a0 + next_s_off + s_off_a1)
+                        if cutlass.const_expr(self.n % 32 == 0)
+                        else (s_row_a1 + next_s_off)
+                    )
+                    sb1 = _ld_global_nc_bf16_broadcast_x2(
+                        (s_row_a0 + next_s_off + s_off_b1)
+                        if cutlass.const_expr(self.n % 32 == 0)
+                        else (s_row_b1 + next_s_off)
+                    )
 
         storage = cutlass.utils.SmemAllocator().allocate(self._shared_storage_cls())
         partials = storage.partials.get_tensor(
@@ -856,7 +942,7 @@ def compile_int8_tc_gemv(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.int8_tc_gemv", 2, key
+                "gemm.blockscaled.int8_tc_gemv", 3, key
             ),
         )
 

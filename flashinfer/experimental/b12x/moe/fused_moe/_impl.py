@@ -819,10 +819,14 @@ class TPMoEPlan:
     max_tokens_per_launch: int
     dynamic_physical_tiles: int | None = None
     dynamic_task_capacity: int | None = None
+    deterministic_output_requested: bool = False
 
     @property
     def deterministic_output(self) -> bool:
-        return self.execution.reduction is OutputReduction.ROUTE_BUFFER_TOPK_SUM
+        return (
+            bool(self.deterministic_output_requested)
+            or self.execution.reduction is OutputReduction.ROUTE_BUFFER_TOPK_SUM
+        )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -7840,6 +7844,7 @@ def plan_tp_moe_execution(
         max_tokens_per_launch=max_tokens_per_launch,
         dynamic_physical_tiles=dynamic_physical_tiles,
         dynamic_task_capacity=dynamic_task_capacity,
+        deterministic_output_requested=bool(deterministic_output),
         decode_config=decode_config,
     )
 
@@ -14124,6 +14129,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 if binding.route_pack_launches is not None
                 else plan.decode_config.w4a16_route_mode or "auto"
             ),
+            schedule_whole_tiles=bool(plan.deterministic_output),
         )
         return _finalize_trellis_output(binding, result)
     activation_spec = _get_activation_kernel_spec(activation, quant_mode=quant_mode)

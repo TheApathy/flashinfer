@@ -113,6 +113,9 @@ def test_w4a16_lower_caps_disables_prefill_fused_sum_when_deterministic():
 def test_prewarm_w4a16_skips_atomic_tc_decode_and_prefill_sum_when_deterministic(
     monkeypatch,
 ):
+    # Ensure execution.py binds the real compile_w4a16_fused_moe before monkeypatching.
+    from b12x.moe._shared.kernels.w4a16.kernel import execution as _w4a16_execution  # noqa: F401
+
     fused_calls: list[dict] = []
     sum_calls: list[dict] = []
 

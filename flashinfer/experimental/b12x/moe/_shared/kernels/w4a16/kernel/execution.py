@@ -594,6 +594,7 @@ def run_w4a16_moe(
     route_mode: str = "auto",
     route_pack_launches=None,
     routes_packed: bool = False,
+    schedule_whole_tiles: bool = False,
     stream: cuda.CUstream | None = None,
 ) -> torch.Tensor:
     activation = normalize_moe_activation(activation)
@@ -1286,6 +1287,7 @@ def run_w4a16_moe(
             tc_decode_fused_sum=use_tc_decode,
             prefill_fused_sum_fp32=use_prefill_fused_sum,
             collect_activation_amax=collect_activation_amax,
+            schedule_whole_tiles=bool(schedule_whole_tiles),
             intermediate_rotation=intermediate_rotation_scales is not None,
             full_rotation=full_rotation,
             intermediate_hadamard=intermediate_hadamard,
@@ -1563,6 +1565,7 @@ def run_w4a16_moe(
         )
     elif (
         fused_launch is not None
+        or bool(schedule_whole_tiles)
         or _intermediate_rotation
         or weight_layout in {"trellis_t256", "iq2_xs", "iq2_xxs", "q8_0"}
         or (mapped_direct and use_direct_topk_routes)

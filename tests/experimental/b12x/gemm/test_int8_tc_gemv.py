@@ -81,8 +81,17 @@ def test_zero_cvt_bf16_magic_bias_identity_all_256_int8_values():
     assert torch.equal(got.view(torch.uint16), ref.view(torch.uint16))
 
 
-def test_int8_tc_gemv_offline_sm121_zero_cvt_zero_spills():
+@pytest.mark.parametrize(
+    ("n", "k", "max_m_tiles", "warps", "n_per_cta", "max_regs"),
+    [
+        (248320, 2560, 1, 8, 16, 64),
+        (262144, 2816, 1, 4, 32, 96),
+        (262144, 2816, 2, 4, 32, 160),
+    ],
+)
+def test_int8_tc_gemv_offline_sm121_zero_cvt_zero_spills(n, k, max_m_tiles, warps, n_per_cta, max_regs):
     import os
+    import re
     import shutil
     import subprocess
     import tempfile
@@ -97,7 +106,9 @@ def test_int8_tc_gemv_offline_sm121_zero_cvt_zero_spills():
     if not os.path.isfile(cuobjdump):
         pytest.skip("cuobjdump not installed")
 
-    kern = Int8Block32MultiRowTCGemvKernel(248320, 2560, 2560, max_m_tiles=1, split_k=1, warps=8, n_per_cta=16)
+    kern = Int8Block32MultiRowTCGemvKernel(
+        n, k, k, max_m_tiles=max_m_tiles, split_k=1, warps=warps, n_per_cta=n_per_cta
+    )
     fake = (
         make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
@@ -109,8 +120,8 @@ def test_int8_tc_gemv_offline_sm121_zero_cvt_zero_spills():
     compiled = cute.compile(
         kern,
         *fake,
-        Int32(1),
-        Int64(2560),
+        Int32(max_m_tiles * 8),
+        Int64(k),
         cuda.CUstream(0),
         options="--gpu-arch sm_121a --keep-cubin",
     )
@@ -124,6 +135,8 @@ def test_int8_tc_gemv_offline_sm121_zero_cvt_zero_spills():
         os.unlink(path)
     assert "LOCAL:0" in res
     assert "STACK:0" in res
+    reg_match = re.search(r"REG:(\d+)", res)
+    assert reg_match is not None and int(reg_match.group(1)) <= max_regs, res
     assert "I2F" not in sass
     assert "LDG.E.EF" in sass
     assert "LDG.E.U16.CONSTANT" in sass
