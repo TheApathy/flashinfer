@@ -19,7 +19,12 @@ from b12x._lib.compiler import run_compiled
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled, pack_f32x2_to_bfloat2
 from b12x._lib.intrinsics.reduction import block_reduce, warp_reduce
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
-from b12x._lib.intrinsics.memory import ld_global_v4_u32, st_global_v4_u32, u32_as_f32
+from b12x._lib.intrinsics.memory import (
+    ld_global_nc_v4_u32,
+    ld_global_v4_u32,
+    st_global_v4_u32,
+    u32_as_f32,
+)
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
@@ -575,7 +580,7 @@ class _Combine:
         stream: cuda.CUstream,
     ) -> None:
         self.kernel(state, block_output, logits, combined, logit_stride).launch(
-            grid=(tokens, self.streams, self.column_blocks),
+            grid=(tokens * Int32(self.streams), self.column_blocks, 1),
             block=(_THREADS, 1, 1),
             stream=stream,
         )
@@ -589,15 +594,16 @@ class _Combine:
         combined: cute.Pointer,
         logit_stride: Int64,
     ) -> None:
-        token, residual_stream, column_block = cute.arch.block_idx()
+        row, column_block, _ = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
+        row_i = Int64(row)
+        token = row_i // Int64(self.streams)
+        residual_stream = row_i % Int64(self.streams)
         column = Int32(column_block) * Int32(_THREADS) + Int32(thread)
         if column < Int32(self.hidden_size):
-            state_offset = (
-                Int64(token) * Int64(self.streams) + Int64(residual_stream)
-            ) * Int64(self.hidden_size) + column.to(Int64)
-            output_offset = Int64(token) * Int64(self.hidden_size) + column.to(Int64)
-            logit_offset = Int64(token) * logit_stride + Int64(residual_stream)
+            state_offset = row_i * Int64(self.hidden_size) + column.to(Int64)
+            output_offset = token * Int64(self.hidden_size) + column.to(Int64)
+            logit_offset = token * logit_stride + residual_stream
             scaled_logit = Float32(logits[logit_offset]) / Float32(self.streams)
             scale = Float32(2.0) * cute.math.rcp(
                 Float32(1.0) + cute.math.exp(-scaled_logit, fastmath=True),
@@ -651,7 +657,7 @@ class _CombineNorm:
             eps,
             logit_stride,
         ).launch(
-            grid=(tokens, self.streams, 1),
+            grid=(tokens * Int32(self.streams), 1, 1),
             block=(_THREADS, 1, 1),
             stream=stream,
         )
@@ -668,15 +674,16 @@ class _CombineNorm:
         eps: Float32,
         logit_stride: Int64,
     ) -> None:
-        token, residual_stream, _ = cute.arch.block_idx()
+        row, _, _ = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
+        row_i = Int64(row)
+        token = row_i // Int64(self.streams)
+        residual_stream = row_i % Int64(self.streams)
         thread_i = Int32(thread)
-        state_base = (
-            Int64(token) * Int64(self.streams) + Int64(residual_stream)
-        ) * Int64(self.hidden_size)
-        output_base = Int64(token) * Int64(self.hidden_size)
-        weight_base = Int64(residual_stream) * Int64(self.hidden_size)
-        logit_offset = Int64(token) * logit_stride + Int64(residual_stream)
+        state_base = row_i * Int64(self.hidden_size)
+        output_base = token * Int64(self.hidden_size)
+        weight_base = residual_stream * Int64(self.hidden_size)
+        logit_offset = token * logit_stride + residual_stream
         scale = Float32(2.0) * _sigmoid(
             Float32(logits[logit_offset]) / Float32(self.streams)
         )
@@ -772,7 +779,7 @@ class _PackedCombineNorm:
             eps,
             logit_stride,
         ).launch(
-            grid=(tokens, self.streams, 1),
+            grid=(tokens * Int32(self.streams), 1, 1),
             block=(self._THREADS, 1, 1),
             stream=stream,
         )
@@ -789,8 +796,11 @@ class _PackedCombineNorm:
         eps: Float32,
         logit_stride: Int64,
     ) -> None:
-        token, residual_stream, _ = cute.arch.block_idx()
+        row, _, _ = cute.arch.block_idx()
         thread, _, _ = cute.arch.thread_idx()
+        row_i = Int64(row)
+        token = row_i // Int64(self.streams)
+        residual_stream = row_i % Int64(self.streams)
         thread_i = Int32(thread)
         allocator = cutlass.utils.SmemAllocator()
         reduction = allocator.allocate_tensor(
@@ -802,30 +812,22 @@ class _PackedCombineNorm:
         lane = thread_i % Int32(32)
         scale = Float32(0.0)
         if lane == Int32(0):
-            logit_offset = Int64(token) * logit_stride + Int64(residual_stream)
+            logit_offset = token * logit_stride + residual_stream
             scale = Float32(2.0) * _sigmoid(
                 Float32(logits[logit_offset]) / Float32(self.streams)
             )
         scale = Float32(cute.arch.shuffle_sync(scale, Int32(0)))
 
-        state_base = Int64(state.toint()) + (
-            (Int64(token) * Int64(self.streams) + Int64(residual_stream))
-            * Int64(self.hidden_size * 2)
-        )
-        output_base = Int64(block_output.toint()) + Int64(token) * Int64(
+        row_bytes = row_i * Int64(self.hidden_size * 2)
+        state_base = Int64(state.toint()) + row_bytes
+        output_base = Int64(block_output.toint()) + token * Int64(
             self.hidden_size * 2
         )
-        weight_base = Int64(weight.toint()) + Int64(residual_stream) * Int64(
+        weight_base = Int64(weight.toint()) + residual_stream * Int64(
             self.hidden_size * (4 if self.fp32_weight else 2)
         )
-        combined_base = Int64(combined.toint()) + (
-            (Int64(token) * Int64(self.streams) + Int64(residual_stream))
-            * Int64(self.hidden_size * 2)
-        )
-        normalized_base = Int64(normalized.toint()) + (
-            (Int64(token) * Int64(self.streams) + Int64(residual_stream))
-            * Int64(self.hidden_size * 2)
-        )
+        combined_base = Int64(combined.toint()) + row_bytes
+        normalized_base = Int64(normalized.toint()) + row_bytes
 
         rounded = cute.make_rmem_tensor((self.items, self._PACK_ELEMENTS), Float32)
         square_sum = Float32(0.0)
@@ -836,7 +838,7 @@ class _PackedCombineNorm:
             if pack < Int32(self.packs):
                 byte_offset = pack.to(Int64) * Int64(16)
                 state_words = ld_global_v4_u32(state_base + byte_offset)
-                output_words = ld_global_v4_u32(output_base + byte_offset)
+                output_words = ld_global_nc_v4_u32(output_base + byte_offset)
                 combined_words = cute.make_rmem_tensor((4,), Uint32)
                 for word in cutlass.range_constexpr(4):
                     state_lo, state_hi = bfloat2_to_float2_scaled(
@@ -879,13 +881,13 @@ class _PackedCombineNorm:
                 gains = cute.make_rmem_tensor((self._PACK_ELEMENTS,), Float32)
                 if cutlass.const_expr(self.fp32_weight):
                     for half in cutlass.range_constexpr(2):
-                        words = ld_global_v4_u32(
+                        words = ld_global_nc_v4_u32(
                             weight_base + byte_offset * Int64(2) + Int64(half * 16)
                         )
                         for word in cutlass.range_constexpr(4):
                             gains[half * 4 + word] = u32_as_f32(words[word])
                 else:
-                    weight_words = ld_global_v4_u32(weight_base + byte_offset)
+                    weight_words = ld_global_nc_v4_u32(weight_base + byte_offset)
                     for word in cutlass.range_constexpr(4):
                         lo, hi = bfloat2_to_float2_scaled(
                             weight_words[word], Float32(1.0)
@@ -965,7 +967,7 @@ def _compile(
                 *args,
                 compile_spec=KernelCompileSpec.from_key(
                     "norm.hyperconnection.cute",
-                    11,
+                    12,
                     key,
                 ),
             )
@@ -1114,21 +1116,42 @@ def combine_norm(
     streams: int,
     hidden_size: int,
     zero_centered: bool = True,
+    reduction_num_warps: int | None = None,
 ) -> None:
     tokens = int(state.shape[0])
     packed = int(hidden_size) % _PackedCombineNorm._PACK_ELEMENTS == 0
+    if reduction_num_warps is None:
+        warps = (
+            10
+            if packed and int(hidden_size) // _PackedCombineNorm._PACK_ELEMENTS == 320
+            else 8
+        )
+    else:
+        warps = int(reduction_num_warps)
+        if not packed and warps != 8:
+            raise ValueError("non-packed combine_norm requires reduction_num_warps=8")
+        if packed and warps not in (8, 10, 16):
+            raise ValueError(
+                "packed combine_norm reduction_num_warps must be one of (8, 10, 16), "
+                f"got {warps}"
+            )
     key = (
         "combine_norm_packed" if packed else "combine_norm",
         int(streams),
         int(hidden_size),
         str(weight.dtype),
         bool(zero_centered),
+        warps,
     )
     _run(
         key,
         (
             _PackedCombineNorm(
-                streams, hidden_size, zero_centered, weight.dtype == torch.float32
+                streams,
+                hidden_size,
+                zero_centered,
+                weight.dtype == torch.float32,
+                threads=warps * 32,
             )
             if packed
             else _CombineNorm(

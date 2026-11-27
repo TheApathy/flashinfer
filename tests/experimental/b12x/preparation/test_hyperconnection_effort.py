@@ -168,13 +168,21 @@ def test_explicit_effort_overrides_environment(monkeypatch):
 
 @pytest.mark.parametrize(
     "rows,hidden,warps",
-    [(128, 2560, {8, 10, 16}), (129, 2560, {8}), (128, 2559, {8}), (128, 2561, {8})],
+    [
+        (128, 2560, {8, 10, 16}),
+        (129, 2560, {8, 10, 16}),
+        (4096, 2560, {8, 10, 16}),
+        (128, 2559, {8}),
+        (128, 2561, {8}),
+        (4096, 2559, {8}),
+    ],
 )
 def test_combine_norm_cta_candidates_require_packed_width(rows, hidden, warps):
     q = replace(query("combine_norm", hidden=hidden), max_tokens=rows)
     configurations = list(_tuning.TUNING.parameter_space(q, None).configurations())
     assert {choice["reduction_num_warps"] for choice in configurations} == warps
     default = _tuning.TUNING.default_config(q, None)
+    assert assignment(default) in [dict(choice) for choice in configurations]
     if hidden % 8:
         for larger in (10, 16):
             with pytest.raises(ValueError, match="reduction_num_warps"):

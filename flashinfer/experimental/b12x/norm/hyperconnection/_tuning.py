@@ -90,16 +90,23 @@ def _default_config(
     _device: DeviceIdentity | None,
 ) -> HyperConnectionConfig:
     reduction_block_h = 1 << (query.hidden_size - 1).bit_length()
+    if query.operation == "combine_norm":
+        reduction_num_warps = (
+            10
+            if query.hidden_size % 8 == 0 and query.hidden_size // 8 == 320
+            else 8
+        )
+    elif _uses_triton_reduction(query) and reduction_block_h >= 2048:
+        reduction_num_warps = 8
+    else:
+        reduction_num_warps = 4
     return HyperConnectionConfig(
         backend="cutedsl",
         reduction_block_h=reduction_block_h,
         pointwise_block=min(256, reduction_block_h)
         if query.operation == "gate_mean"
         else 256,
-        reduction_num_warps=8
-        if query.operation == "combine_norm"
-        or (_uses_triton_reduction(query) and reduction_block_h >= 2048)
-        else 4,
+        reduction_num_warps=reduction_num_warps,
     )
 
 
@@ -290,9 +297,7 @@ def _tuning_parameters(query, device):
         else (covering,),
         "pointwise_block": blocks if operation == "gate_mean" else (256,),
         "reduction_num_warps": (
-            (8, 10, 16)
-            if query.max_tokens <= 128 and query.hidden_size % 8 == 0
-            else (8,)
+            (8, 10, 16) if query.hidden_size % 8 == 0 else (8,)
         )
         if operation == "combine_norm"
         else (1, 2, 4, 8)
@@ -341,7 +346,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate,
     default_config=_default_config,
-    candidate_contract_version=9,
+    candidate_contract_version=10,
     knobs=(
         Knob(name="reduction_block_h", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="pointwise_block", values=None, binding=ParameterBinding.COMPILE),
