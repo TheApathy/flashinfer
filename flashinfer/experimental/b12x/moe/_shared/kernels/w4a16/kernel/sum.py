@@ -11,7 +11,7 @@ from b12x.moe._shared.kernels.w4a16.kernel.config import (
     _covering_count,
     _materialize_w4a16_topk_route_f32,
 )
-from b12x._lib.intrinsics.memory import ld_global_v4_u32, st_global_v4_u32
+from b12x._lib.intrinsics.memory import ld_global_cs_v4_u32, st_global_cs_v4_u32
 from b12x.comm.pcie._cute_intrinsics import (
     pack_f32x2_to_bf16x2,
     pack_f32x2_to_f16x2,
@@ -90,13 +90,23 @@ class W4A16TopKSumKernel:
             and self.topk <= 32
         )
         packs = self.hidden_size // 8
-        self.vec8_tiles_h = 14 if packs >= 256 else 4 if packs >= 128 else 1
-        self.vec8_packs_per_tile = (packs + self.vec8_tiles_h - 1) // self.vec8_tiles_h
-        self.vec8_threads = (
-            64
-            if self.vec8_packs_per_tile <= 64
-            else 128 if self.vec8_packs_per_tile <= 128 else 256
-        )
+        # Each 128-bit pack holds 8 BF16/FP16 elements (16 bytes). Size tiles
+        # to whole warps and 128-byte cache-line multiples so tile boundaries
+        # do not split cache lines across CTAs and threads stay full-warp
+        # aligned: 64 packs (1024 B, 2 warps) for packs >= 256, 32 packs
+        # (512 B, 1 warp) for 64 <= packs < 256, and a single CTA tile below.
+        if packs >= 256:
+            self.vec8_packs_per_tile = 64
+            self.vec8_tiles_h = _covering_count(packs, 64)
+            self.vec8_threads = 64
+        elif packs >= 64:
+            self.vec8_packs_per_tile = 32
+            self.vec8_tiles_h = _covering_count(packs, 32)
+            self.vec8_threads = 32
+        else:
+            self.vec8_packs_per_tile = packs
+            self.vec8_tiles_h = 1
+            self.vec8_threads = 32 if packs <= 32 else 64
 
     @cute.jit
     def _unpack_pair(self, value: cutlass.Uint32):
@@ -180,9 +190,7 @@ class W4A16TopKSumKernel:
         else:
             total = active_m * Int32(self.hidden_size)
             grid = (_covering_count(total, self.cta_threads), 1, 1)
-        launch_threads = (
-            self.vec8_threads if self.vec8_fast_path else self.cta_threads
-        )
+        launch_threads = self.vec8_threads if self.vec8_fast_path else self.cta_threads
         self.kernel(
             fc2_flat,
             output_flat,
@@ -519,8 +527,10 @@ class W4A16TopKSumKernel:
                     output_flat[out_base + Int32(3)] = acc3
             return
         if cutlass.const_expr(self.vec8_fast_path):
-            # One CTA per token: compact valid local-expert routes once into shared memory
-            # in ascending route order (exact FP32 accumulation), then vectorize 128-bit loads/stores.
+            # One CTA per (token, hidden-tile): compact valid local-expert routes once
+            # into shared memory in ascending route order (exact FP32 accumulation),
+            # then stream 128-bit loads/stores so single-use route outputs do not
+            # thrash L2 cache.
             tid = Int32(tidx)
             tok = Int32(bidx)
             smem = cutlass.utils.SmemAllocator()
@@ -528,7 +538,9 @@ class W4A16TopKSumKernel:
             @cute.struct
             class RouteShm:
                 active_rows: cute.struct.Align[cute.struct.MemRange[Int32, 32], 16]
-                active_w: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, 32], 16]
+                active_w: cute.struct.Align[
+                    cute.struct.MemRange[cutlass.Float32, 32], 16
+                ]
                 count: cute.struct.Align[cute.struct.MemRange[Int32, 4], 16]
 
             st = smem.allocate(RouteShm)
@@ -564,41 +576,50 @@ class W4A16TopKSumKernel:
             n_act = cnt_t[0]
             packs = Int32(self.hidden_size // 8)
             tile_start = Int32(bidy) * Int32(self.vec8_packs_per_tile)
-            tile_end = cutlass.min(
-                tile_start + Int32(self.vec8_packs_per_tile), packs
-            )
+            tile_end = cutlass.min(tile_start + Int32(self.vec8_packs_per_tile), packs)
             fc2_base_addr = Int64(fc2_flat.iterator.toint())
             out_base_addr = Int64(output_flat.iterator.toint())
             pack = tile_start + tid
-            while pack < tile_end:
+            if pack < tile_end:
                 acc = cute.make_rmem_tensor((8,), cutlass.Float32)
                 for e in cutlass.range_constexpr(8):
                     acc[e] = cutlass.Float32(0.0)
                 i = Int32(0)
                 while i < n_act:
                     row = arows[i]
-                    addr = fc2_base_addr + (Int64(row) * Int64(packs) + Int64(pack)) * Int64(16)
-                    words = ld_global_v4_u32(addr)
+                    addr = fc2_base_addr + (
+                        Int64(row) * Int64(packs) + Int64(pack)
+                    ) * Int64(16)
+                    words = ld_global_cs_v4_u32(addr)
                     if cutlass.const_expr(self.apply_topk_weights):
                         wt = aw[i]
                         for p in cutlass.range_constexpr(4):
                             lo, hi = self._unpack_pair(words[p])
-                            acc[p * 2] = acc[p * 2] + _materialize_w4a16_topk_route_f32(lo) * wt
-                            acc[p * 2 + 1] = acc[p * 2 + 1] + _materialize_w4a16_topk_route_f32(hi) * wt
+                            acc[p * 2] = (
+                                acc[p * 2] + _materialize_w4a16_topk_route_f32(lo) * wt
+                            )
+                            acc[p * 2 + 1] = (
+                                acc[p * 2 + 1]
+                                + _materialize_w4a16_topk_route_f32(hi) * wt
+                            )
                     else:
                         for p in cutlass.range_constexpr(4):
                             lo, hi = self._unpack_pair(words[p])
-                            acc[p * 2] = acc[p * 2] + _materialize_w4a16_topk_route_f32(lo)
-                            acc[p * 2 + 1] = acc[p * 2 + 1] + _materialize_w4a16_topk_route_f32(hi)
+                            acc[p * 2] = acc[p * 2] + _materialize_w4a16_topk_route_f32(
+                                lo
+                            )
+                            acc[p * 2 + 1] = acc[
+                                p * 2 + 1
+                            ] + _materialize_w4a16_topk_route_f32(hi)
                     i += Int32(1)
-                st_global_v4_u32(
-                    out_base_addr + (Int64(tok) * Int64(packs) + Int64(pack)) * Int64(16),
+                st_global_cs_v4_u32(
+                    out_base_addr
+                    + (Int64(tok) * Int64(packs) + Int64(pack)) * Int64(16),
                     self._pack_pair(acc[0], acc[1]),
                     self._pack_pair(acc[2], acc[3]),
                     self._pack_pair(acc[4], acc[5]),
                     self._pack_pair(acc[6], acc[7]),
                 )
-                pack += Int32(self.vec8_threads)
             return
         idx = Int32(bidx) * Int32(self.cta_threads) + Int32(tidx)
         total = active_m * Int32(self.hidden_size)
