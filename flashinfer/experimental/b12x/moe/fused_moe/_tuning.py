@@ -128,6 +128,8 @@ class MoeDecodeConfig:
     micro_fc1_pipeline_stages: int = 2
     w4a16_direct_schedule: str = "fused"
     w4a16_packed_schedule: str = "fused"
+    w4a16_small_m_occupancy: int = 1
+    w4a16_a4_prefill_warps: int = 8
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "MoeDecodeConfig":
@@ -153,7 +155,12 @@ class MoeDecodeConfig:
             "w4a16_fc1_pipeline_stages",
             "w4a16_direct_schedule",
         }
-        if set(payload) - {"w4a16_packed_schedule"} != expected:
+        optional = {
+            "w4a16_packed_schedule",
+            "w4a16_small_m_occupancy",
+            "w4a16_a4_prefill_warps",
+        }
+        if set(payload) - optional != expected:
             raise ValueError(
                 "MoE decode config fields must be exactly "
                 f"{sorted(expected)}; got {sorted(payload)}"
@@ -222,6 +229,12 @@ class MoeDecodeConfig:
             raise TypeError(
                 "w4a16_tile_config must contain FC1 K/N and FC2 K/N integers"
             )
+        w4a16_small_m_occupancy = payload.get("w4a16_small_m_occupancy", 1)
+        if type(w4a16_small_m_occupancy) is not int:
+            raise TypeError("w4a16_small_m_occupancy must be an integer")
+        w4a16_a4_prefill_warps = payload.get("w4a16_a4_prefill_warps", 8)
+        if type(w4a16_a4_prefill_warps) is not int:
+            raise TypeError("w4a16_a4_prefill_warps must be an integer")
         return cls(
             backend=backend,
             route_planner=route_planner,
@@ -244,6 +257,8 @@ class MoeDecodeConfig:
             w4a16_fc1_pipeline_stages=payload["w4a16_fc1_pipeline_stages"],
             w4a16_direct_schedule=payload["w4a16_direct_schedule"],
             w4a16_packed_schedule=payload.get("w4a16_packed_schedule", "fused"),
+            w4a16_small_m_occupancy=w4a16_small_m_occupancy,
+            w4a16_a4_prefill_warps=w4a16_a4_prefill_warps,
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -269,6 +284,8 @@ class MoeDecodeConfig:
             "w4a16_fc1_pipeline_stages": self.w4a16_fc1_pipeline_stages,
             "w4a16_direct_schedule": self.w4a16_direct_schedule,
             "w4a16_packed_schedule": self.w4a16_packed_schedule,
+            "w4a16_small_m_occupancy": self.w4a16_small_m_occupancy,
+            "w4a16_a4_prefill_warps": self.w4a16_a4_prefill_warps,
         }
 
 
@@ -286,6 +303,59 @@ def _split_packed_projections_supported(query):
         and query.activation in {"silu", "situ", "swigluoai_uninterleave"}
         and not query.collect_activation_amax
         and not query.controls.get("w4a16_prefill_fused_sum", False)
+    )
+
+
+def _w4a16_small_m_occupancy_supported(query: MoeDecodeQuery) -> bool:
+    """Packed NVFP4 E4M3-K16 weights support two resident CTAs per SM at M8."""
+    weight_layout = query.w4a16_weight_layout or (
+        "packed" if query.source_format == "modelopt_nvfp4" else None
+    )
+    scale_format = query.w4a16_scale_format or (
+        "e4m3_k16" if query.source_format == "modelopt_nvfp4" else None
+    )
+    return bool(
+        (query.quant_mode == "w4a16" or "w4a16" in query.quant_modes)
+        and query.source_format == "modelopt_nvfp4"
+        and weight_layout == "packed"
+        and scale_format == "e4m3_k16"
+        and query.a4_prefill is not True
+    )
+
+
+def _w4a16_a4_prefill_warps_supported(query: MoeDecodeQuery) -> bool:
+    """Explicit A4 prefill on packed NVFP4 E4M3-K16 weights supports 8 or 16 warps."""
+    if (
+        query.a4_prefill is not True
+        or not query.controls.get("w4a16_a4_prefill_enabled", True)
+        or not (query.quant_mode == "w4a16" or "w4a16" in query.quant_modes)
+        or query.source_format != "modelopt_nvfp4"
+        or query.apply_router_weight_on_input
+        or query.collect_activation_amax
+        or query.route_num_experts not in (None, 0, query.num_experts)
+    ):
+        return False
+    import torch
+    from b12x.moe._shared.kernels.w4a16.prefill_a4 import a4_prefill_supported
+
+    weight_layout = query.w4a16_weight_layout or "packed"
+    scale_format = query.w4a16_scale_format or "e4m3_k16"
+    swiglu_limit = (
+        float(query.swiglu_limit)
+        if query.swiglu_limit in ("+inf", "-inf")
+        else query.swiglu_limit
+    )
+    return bool(
+        a4_prefill_supported(
+            prepared_layout=weight_layout,
+            scale_format=scale_format,
+            activation=query.activation,
+            is_gated=query.activation == "silu",
+            swiglu_limit=swiglu_limit,
+            dtype=getattr(torch, query.io_dtype),
+            hidden_size=query.hidden_size,
+            intermediate_size=query.intermediate_size,
+        )
     )
 
 
@@ -336,33 +406,79 @@ def _validate_w4a16_launch(query, config):
     if tiles[0] * tiles[1] != tiles[2] * tiles[3]:
         raise ValueError("fused W4A16 FC1/FC2 thread counts must match")
     from b12x.moe._shared.kernels.w4a16.kernel.config import (
-        _candidate_tile_fits,
         _DEFAULT_MAX_SHARED_MEM,
+        _DEFAULT_SHARED_MEM_PER_SM,
+        _DEVICE_MAX_REG_BYTES,
+        _candidate_tile_fits,
+        _resident_cta_shared_bytes,
+        _shared_memory_footprint,
+        _w4a16_num_regs,
     )
 
+    weight_layout = (
+        query.source_format
+        if is_block_codec
+        else (query.w4a16_weight_layout or "packed")
+    )
+    scale_format = query.w4a16_scale_format or "e4m3_k16"
     fc1_n = moe_activation_w1_rows(query.activation, query.intermediate_size)
     for n, k, tile_k, tile_n, phase_stages in (
         (fc1_n, query.hidden_size, *tiles[:2], fc1_stages or stages),
         (query.hidden_size, query.intermediate_size, *tiles[2:], stages),
     ):
+        cta_threads = tile_n * tile_k // 64
         if not _candidate_tile_fits(
             problem_n=n,
             problem_k=k,
             cta_m_blocks=(block + 15) // 16,
             tile_n=tile_n,
             tile_k=tile_k,
-            cta_threads=tile_n * tile_k // 64,
+            cta_threads=cta_threads,
             max_shared_mem=_DEFAULT_MAX_SHARED_MEM - 512,
-            weight_layout=query.source_format
-            if is_block_codec
-            else (query.w4a16_weight_layout or "packed"),
-            scale_format=query.w4a16_scale_format or "e4m3_k16",
+            weight_layout=weight_layout,
+            scale_format=scale_format,
             uses_m_block_8=block == 8,
             pipeline_stages=phase_stages,
+            small_m_occupancy=config.w4a16_small_m_occupancy,
         ):
             raise ValueError(
                 "W4A16 tile/pipeline exceeds geometry or shared-memory limits"
             )
+        if (
+            config.w4a16_small_m_occupancy == 2
+            and block == 8
+            and weight_layout == "packed"
+            and scale_format == "e4m3_k16"
+        ):
+            smem_bytes = _shared_memory_footprint(
+                cta_m_blocks=(block + 15) // 16,
+                tile_n=tile_n,
+                tile_k=tile_k,
+                scale_format=scale_format,
+                weight_layout=weight_layout,
+                uses_m_block_8=block == 8,
+                pipeline_stages=phase_stages,
+                small_m_occupancy=2,
+                problem_k=k,
+            )
+            num_regs = _w4a16_num_regs(
+                cta_threads=cta_threads,
+                cta_m_blocks=(block + 15) // 16,
+                cta_n_blocks=tile_n // 16,
+                cta_k_blocks=tile_k // 16,
+                uses_m_block_8=block == 8,
+                weight_layout=weight_layout,
+            )
+            if (
+                _DEVICE_MAX_REG_BYTES // (max(num_regs, 1) * cta_threads * 4) < 2
+                or _DEFAULT_MAX_SHARED_MEM // (smem_bytes + 1536) < 2
+                or 2 * _resident_cta_shared_bytes(smem_bytes)
+                > _DEFAULT_SHARED_MEM_PER_SM
+            ):
+                raise ValueError(
+                    "two-CTA small-M W4A16 occupancy exceeds register or "
+                    "shared-memory residency limits"
+                )
 
 
 def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> None:
@@ -689,6 +805,30 @@ def validate_moe_decode_config(
         and query.w4a16_weight_layout == "modelopt"
     ):
         raise ValueError("split W4A16 execution requires native direct routing")
+    if type(config.w4a16_small_m_occupancy) is not int:
+        raise TypeError("w4a16_small_m_occupancy must be an integer")
+    if config.w4a16_small_m_occupancy not in (1, 2):
+        raise ValueError("w4a16_small_m_occupancy must be 1 or 2")
+    if config.w4a16_small_m_occupancy == 2 and not (
+        config.backend == "w4a16"
+        and config.w4a16_route_mode == "packed"
+        and config.w4a16_block_size_m == 8
+        and _w4a16_small_m_occupancy_supported(query)
+    ):
+        raise ValueError(
+            "two-CTA small-M W4A16 occupancy requires packed NVFP4 E4M3-K16 M8 routing"
+        )
+    if type(config.w4a16_a4_prefill_warps) is not int:
+        raise TypeError("w4a16_a4_prefill_warps must be an integer")
+    if config.w4a16_a4_prefill_warps not in (8, 16):
+        raise ValueError("w4a16_a4_prefill_warps must be 8 or 16")
+    if config.w4a16_a4_prefill_warps == 16 and not (
+        config.backend == "w4a16" and _w4a16_a4_prefill_warps_supported(query)
+    ):
+        raise ValueError(
+            "16-warp A4 prefill requires explicit a4_prefill on compatible "
+            "packed NVFP4 W4A16 weights"
+        )
     if query.quant_mode == "w4a16":
         if config.backend != "w4a16":
             raise ValueError("W4A16 queries require the W4A16 backend")
@@ -796,11 +936,11 @@ def validate_moe_decode_config(
 
 
 def _csf_default_config(query, config, device):
-    """Choose conservative SM120 scale and tile defaults from routing density."""
+    """Choose conservative SM120/SM121 scale and tile defaults from routing density."""
     if (
         not query.csf_inline_scales
         or device is None
-        or device.compute_capability != (12, 0)
+        or device.compute_capability not in ((12, 0), (12, 1))
         or _compact_w4a8_query(query)
     ):
         return config
@@ -1098,6 +1238,11 @@ def _tuning_parameters(query, device):
         w4a16_values["w4a16_fc1_pipeline_stages"] = (None, 2, 3, 4, 5)
     if _split_packed_projections_supported(query):
         w4a16_values["w4a16_packed_schedule"] = ("fused", "split")
+    if _w4a16_small_m_occupancy_supported(query):
+        w4a16_values["w4a16_small_m_occupancy"] = (1, 2)
+    a4_prefill_warps_supported = _w4a16_a4_prefill_warps_supported(query)
+    if a4_prefill_warps_supported:
+        w4a16_values["w4a16_a4_prefill_warps"] = (8, 16)
     # Compact W4A8 backend, tile, and inline-scale choices are measured, not
     # pruned. The per-row micro kernel, the M16 dynamic kernel, and inline
     # scales each win in a band that depends on the device and routing density;
@@ -1153,6 +1298,18 @@ def _tuning_parameters(query, device):
             return elements <= device.sm_count * 128 * 8
         return True
 
+    def a4_prefill_search(choice):
+        if not a4_prefill_warps_supported or choice["backend"] != "w4a16":
+            return True
+        # Explicit A4 prefill executes A4PackedPrefillGemm with fixed M128/K64
+        # geometry, so W4A16 tile/block/pipeline sweeps do not affect the A4
+        # kernels. Audit effort retains the full Cartesian product.
+        return (
+            choice["w4a16_tile_config"] is None
+            and choice["w4a16_block_size_m"] is None
+            and choice["w4a16_pipeline_stages"] is None
+        )
+
     grid_knob = next(knob for knob in space.knobs if knob.name == "max_active_clusters")
     top_cap = max((value for value in grid_knob.values if value is not None), default=0)
     return ParameterSpace.create(
@@ -1165,6 +1322,7 @@ def _tuning_parameters(query, device):
         ),
         efficiency_predicates=(
             compact_packed_search,
+            a4_prefill_search,
             # Caps below a quarter of the ladder's top rung never win a race.
             lambda p: (
                 p["max_active_clusters"] is None
@@ -1263,7 +1421,7 @@ FC2_TUNING = replace(FC2_TUNING, validate_query=_validate_fc2_query)
 TUNING = TuningContract(
     component_id="moe.decode",
     query_schema_version=33,
-    config_schema_version=34,
+    config_schema_version=35,
     query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
     config_fields=frozenset(MoeDecodeConfig.__dataclass_fields__),
     encode_query=MoeDecodeQuery.to_dict,
@@ -1272,7 +1430,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=73,
+    candidate_contract_version=74,
     knobs=(
         Knob(
             name="backend",
@@ -1407,6 +1565,26 @@ TUNING = TuningContract(
             values=(None,),
             binding=ParameterBinding.COMPILE,
             when=FrozenMapping({"backend": "w4a16", "w4a16_route_mode": "packed"}),
+        ),
+        Knob(
+            name="w4a16_small_m_occupancy",
+            values=(1,),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping(
+                {
+                    "backend": "w4a16",
+                    "w4a16_route_mode": "packed",
+                    "w4a16_block_size_m": 8,
+                }
+            ),
+            otherwise=1,
+        ),
+        Knob(
+            name="w4a16_a4_prefill_warps",
+            values=(8,),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "w4a16"}),
+            otherwise=8,
         ),
     ),
     materialize=_materialize_tuning,

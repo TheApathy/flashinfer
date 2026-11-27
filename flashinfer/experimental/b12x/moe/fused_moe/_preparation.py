@@ -382,13 +382,21 @@ def _lower_caps(
             query.controls.get("w4a16_prefill_fused_sum", False)
         ),
         trellis_decode_table=str(query.controls.get("trellis_decode_table", "auto")),
-        w4a16_small_m_occupancy=int(query.controls.get("w4a16_small_m_occupancy", 1)),
+        w4a16_small_m_occupancy=(
+            config.w4a16_small_m_occupancy
+            if config.w4a16_block_size_m == 8
+            else int(query.controls.get("w4a16_small_m_occupancy", 1))
+        ),
         w4a16_a4_prefill_enabled=bool(
             query.controls.get("w4a16_a4_prefill_enabled", False)
             and query.a4_prefill is not False
         ),
         w4a16_a4_prefill_terms=int(query.controls.get("w4a16_a4_prefill_terms", 1)),
-        w4a16_a4_prefill_warps=int(query.controls.get("w4a16_a4_prefill_warps", 8)),
+        w4a16_a4_prefill_warps=(
+            config.w4a16_a4_prefill_warps
+            if query.a4_prefill is True
+            else int(query.controls.get("w4a16_a4_prefill_warps", 8))
+        ),
         w4a16_skip_empty_m_blocks=bool(
             query.controls.get("w4a16_skip_empty_m_blocks", True)
         ),
