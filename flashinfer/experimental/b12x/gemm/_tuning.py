@@ -448,7 +448,9 @@ def knob_values(query):
         and query.max_rows <= 16
         and query.recipe in ("nvfp4", "block_fp8")
     )
-    if query.recipe in ("mxfp8", "block_fp8"):
+    if query.recipe == "block_fp8":
+        split_k_values = (1, 2, 3, 4)
+    elif query.recipe == "mxfp8":
         split_k_values = (1, 2, 4)
     elif small_nvfp4_decode:
         split_k_values = (
@@ -629,6 +631,14 @@ def validate_config(query, config, device):
         ):
             raise ValueError(
                 "dense GEMM split-K requires unswapped single-batch TMA decode and divisible K"
+            )
+        if config.split_k_slices == 3 and not (
+            query.allow_bf16_atomic_reduction
+            and _module__lib_dense_gemm_config._B12X_DENSE_SPLITK_TURBO
+            and query.output_dtype == "bfloat16"
+        ):
+            raise ValueError(
+                "three-way split-K requires the production atomic reduction path"
             )
         if (
             config.split_k_slices == 4
@@ -847,7 +857,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=37,
+    candidate_contract_version=38,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),
@@ -865,7 +875,7 @@ TUNING = TuningContract(
         Knob(name="swap_ab", values=(False, True), binding=ParameterBinding.COMPILE),
         Knob(
             name="split_k_slices",
-            values=(None, 1, 2, 4),
+            values=(None, 1, 2, 3, 4),
             binding=ParameterBinding.COMPILE,
         ),
         Knob(

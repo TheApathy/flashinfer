@@ -398,7 +398,8 @@ def _dense_gemm_policy_for(
             )
     if not _B12X_DENSE_SPLITK_TURBO and allow_bf16_atomic_reduction:
         # Preserve the existing non-atomic default when the turbo policy is off.
-        split_k_slices = min(split_k_slices, 2)
+        if split_k_slices > 2:
+            split_k_slices = 2 if k % (2 * tile_k) == 0 else 1
     # A declared expected_m owns compile-time tuning for its regime. Without a
     # hint, keep the unroll choice stable throughout the persistent scheduler
     # regime so one warmed kernel covers every live M in that regime.
@@ -473,6 +474,23 @@ def _select_block_fp8_decode_slices(
     minimum_tiles = (sm_count + 3) // 4
     if m > 8 or n_tiles_64 < minimum_tiles or k < 4096:
         return 1
+    if (
+        _B12X_DENSE_SPLITK_TURBO
+        and n_tiles_64 >= sm_count
+        and k % (3 * 128) == 0
+        and (k // 128) // 3 >= 12
+    ):
+        # Prefer three-way atomic split-K when it strictly improves SM wave
+        # efficiency over four-way split-K (e.g. out_proj N=5120, K=6144 on
+        # 48 SMs: 80 * 3 = 240 CTAs = exact 5.00 waves vs 320 CTAs = 6.67).
+        if k % (4 * 128) != 0:
+            return 3
+        ctas_3 = n_tiles_64 * 3
+        ctas_4 = n_tiles_64 * 4
+        eff_3 = ctas_3 / (((ctas_3 + sm_count - 1) // sm_count) * sm_count)
+        eff_4 = ctas_4 / (((ctas_4 + sm_count - 1) // sm_count) * sm_count)
+        if eff_3 > eff_4:
+            return 3
     if k % (4 * 128) == 0:
         return 4
     if k <= 4352 and k % (2 * 128) == 0:

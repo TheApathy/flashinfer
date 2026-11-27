@@ -3409,14 +3409,27 @@ class DenseGemmKernel:
                                         mainloop_producer_state
                                     ),
                                 )
-                            cute.copy(
-                                tma_atom_sfb,
-                                tBgSFB_k,
-                                tBsSFB_pipe,
-                                tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
-                                    mainloop_producer_state
-                                ),
-                            )
+                            if cutlass.const_expr(self.evict_first):
+                                cute.copy(
+                                    tma_atom_sfb,
+                                    tBgSFB_k,
+                                    tBsSFB_pipe,
+                                    tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
+                                        mainloop_producer_state
+                                    ),
+                                    cache_policy=create_l2_evict_first_policy().to(
+                                        Int64
+                                    ),
+                                )
+                            else:
+                                cute.copy(
+                                    tma_atom_sfb,
+                                    tBgSFB_k,
+                                    tBsSFB_pipe,
+                                    tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
+                                        mainloop_producer_state
+                                    ),
+                                )
                             if _k_tile == 0:
                                 cute.arch.griddepcontrol_wait()
                                 if cutlass.const_expr(self.split_k_slices > 1):
@@ -4553,14 +4566,27 @@ class DenseGemmKernel:
                             and not self.compact_nvfp4_sf
                             and not self.direct_sfb_representative
                         ):
-                            cute.copy(
-                                tma_atom_sfb,
-                                tBgSFB_k,
-                                tBsSFB_pipe,
-                                tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
-                                    mainloop_producer_state
-                                ),
-                            )
+                            if cutlass.const_expr(self.evict_first):
+                                cute.copy(
+                                    tma_atom_sfb,
+                                    tBgSFB_k,
+                                    tBsSFB_pipe,
+                                    tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
+                                        mainloop_producer_state
+                                    ),
+                                    cache_policy=create_l2_evict_first_policy().to(
+                                        Int64
+                                    ),
+                                )
+                            else:
+                                cute.copy(
+                                    tma_atom_sfb,
+                                    tBgSFB_k,
+                                    tBsSFB_pipe,
+                                    tma_bar_ptr=mainloop_pipeline.producer_get_barrier(
+                                        mainloop_producer_state
+                                    ),
+                                )
                     if cutlass.const_expr(self.load_path == "cpasync"):
                         cute.arch.cp_async_commit_group()
                         cute.arch.cp_async_wait_group(0)

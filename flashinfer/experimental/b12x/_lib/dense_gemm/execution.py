@@ -742,9 +742,11 @@ def dense_gemm(
                 "_split_k_slices_override is restricted to MXFP8, block-FP8, "
                 "or NVFP4 autotuning"
             )
-        if _split_k_slices_override not in (1, 2, 4):
+        valid_slices = (1, 2, 3, 4) if block_fp8_autotune else (1, 2, 4)
+        if _split_k_slices_override not in valid_slices:
+            allowed_text = "1, 2, 3, or 4" if block_fp8_autotune else "1, 2, or 4"
             raise ValueError(
-                "_split_k_slices_override must be 1, 2, or 4, got "
+                f"_split_k_slices_override must be {allowed_text}, got "
                 f"{_split_k_slices_override}"
             )
         if _split_k_slices_override > 1:
@@ -766,6 +768,12 @@ def dense_gemm(
                     "split-K autotuning requires the staged K-tile count "
                     f"to divide evenly across slices; got K={k}, BK={tile_k}, "
                     f"slices={_split_k_slices_override}"
+                )
+            if _split_k_slices_override == 3 and not (
+                allow_bf16_atomic_reduction and _B12X_DENSE_SPLITK_TURBO
+            ):
+                raise ValueError(
+                    "three-way split-K requires the atomic-BF16 reduction path"
                 )
             if (
                 _split_k_slices_override > 2

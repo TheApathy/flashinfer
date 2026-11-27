@@ -835,7 +835,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=61,
+    candidate_contract_version=62,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE
@@ -980,6 +980,6 @@ FIXED_TUNING = replace(
         backend="cutedsl",
     ),
     query_schema_version=22,
-    candidate_contract_version=2,
+    candidate_contract_version=3,
     validate_query=_validate_fixed_query,
 )

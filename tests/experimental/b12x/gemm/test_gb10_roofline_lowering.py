@@ -45,18 +45,29 @@ def _reject_cuda_init(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "name,out_features,in_features",
+    "name,out_features,in_features,expected_tile,expected_slices",
     (
-        ("out_proj", 5120, 6144),
-        ("in_proj_qkv", 10240, 5120),
-        ("k_proj", 1024, 5120),
-        ("v_proj", 1024, 5120),
+        ("k_proj", 1024, 5120, (32, 64), 4),
+        ("v_proj", 1024, 5120, (32, 64), 4),
+        ("n3072_k3840_nonsplit", 3072, 3840, (16, 64), 1),
+        ("n4096_k4096", 4096, 4096, (32, 64), 4),
+        ("out_proj", 5120, 6144, (32, 64), 3),
+        ("down_proj", 5120, 17408, (32, 64), 4),
+        ("q_proj", 6144, 5120, (32, 64), 4),
+        ("q_proj_k6144", 6144, 6144, (32, 64), 4),
+        ("in_proj_qkv", 10240, 5120, (32, 64), 4),
+        ("in_proj_qkv_k6144", 10240, 6144, (32, 64), 3),
+        ("qgkv_proj", 14336, 5120, (32, 64), 4),
+        ("in_proj_qkvz", 16384, 5120, (32, 64), 4),
+        ("in_proj_qkvz_k6144", 16384, 6144, (32, 64), 3),
     ),
 )
-def test_fixed_lowering_tensor_fp8_m8_gb10_selects_four_way_split_k(
+def test_fixed_lowering_tensor_fp8_m8_gb10_selects_wave_aware_split_k(
     name: str,
     out_features: int,
     in_features: int,
+    expected_tile: tuple[int, int],
+    expected_slices: int,
 ) -> None:
     del name
     query = FixedBlockscaledQuery(
@@ -74,10 +85,34 @@ def test_fixed_lowering_tensor_fp8_m8_gb10_selects_four_way_split_k(
 
     assert use_block is True
     assert lowering.block_fp8 is True
-    assert lowering.mma_tiler_mn == (32, 64)
-    assert lowering.policy.split_k_slices == 4
-    assert lowering.policy.split_k_atomic_bf16 is True
+    assert lowering.mma_tiler_mn == expected_tile
+    assert lowering.policy.split_k_slices == expected_slices
     assert lowering.evict_first is True
+    if expected_slices > 1:
+        assert lowering.policy.split_k_atomic_bf16 is True
+
+
+def test_low_sm_block_fp8_decode_slices_avoids_three_way_without_atomic_turbo(
+    monkeypatch,
+) -> None:
+    import b12x._lib.dense_gemm.config as dense_config
+
+    monkeypatch.setattr(dense_config, "_B12X_DENSE_SPLITK_TURBO", False)
+    # Without atomic BF16 turbo, split_k=3 is disallowed and policy clamps to <=2.
+    assert dense_config._select_block_fp8_decode_slices(8, 5120, 6144, 48) != 3
+    query = FixedBlockscaledQuery(
+        recipe="tensor_fp8",
+        call_kind="packed",
+        max_rows=8,
+        in_features=6144,
+        padded_in_features=6144,
+        out_features=5120,
+        input_dtype="float8_e4m3fn",
+        output_dtype="bfloat16",
+        expected_m=8,
+    )
+    lowering, _ = _fixed_lowering(query, SimpleNamespace(identity=GB10))
+    assert lowering.policy.split_k_slices in (1, 2)
 
 
 def test_fixed_lowering_preserves_sm120_tensor_fp8_route() -> None:
@@ -284,8 +319,152 @@ def test_block_fp8_small_m_choices_include_evict_first_and_split_k() -> None:
     )
     choices = [config for _, config in DENSE_TUNING.choices(query, GB10)]
 
-    assert {c.split_k_slices for c in choices} == {1, 2, 4}
+    assert {c.split_k_slices for c in choices} == {1, 2, 3, 4}
     assert {c.evict_first for c in choices} == {False, True}
+
+    default = DENSE_TUNING.default_config(query, GB10)
+    assert default.split_k_slices == 3
+    DENSE_TUNING.validate_config(query, default, GB10)
+
+    # Non-BF16 output rejects atomic split_k=3.
+    fp16_query = replace(query, output_dtype="float16")
+    with pytest.raises(ValueError, match="split-K"):
+        DENSE_TUNING.validate_config(fp16_query, default, GB10)
+
+    # K not divisible by 3*128 rejects split_k=3.
+    indivisible_query = replace(query, in_features=5120)
+    with pytest.raises(ValueError, match="split-K"):
+        DENSE_TUNING.validate_config(indivisible_query, default, GB10)
+
+
+def test_nvfp4_down_proj_swiglu_choices_preserve_split_k_and_evict_first() -> None:
+    bs_query = BlockscaledQuery(
+        recipe="nvfp4",
+        num_tokens=8,
+        in_features=17408,
+        padded_in_features=17408,
+        out_features=5120,
+        activation_mode="auto",
+        source_activation="swiglu_bf16",
+        activation_scale_available=True,
+        output_mode="provided",
+        workspace_form="provided",
+        expected_m=8,
+    )
+    choices = [c for _, c in BLOCKSCALED_TUNING.choices(bs_query, GB10)]
+    fused = [c for c in choices if c.mode == "quantized" and c.fuse_swiglu]
+    assert fused
+    assert {
+        c.dense_config["split_k_slices"] for c in fused if c.dense_config is not None
+    } == {None, 2, 4}
+    assert any(
+        c.dense_config is not None
+        and c.dense_config["split_k_slices"] == 4
+        and c.dense_config["target_occupancy"] == 1
+        and c.dense_config["evict_first"]
+        for c in fused
+    )
+
+
+def test_autotuner_l2_flush_sizing_and_per_sample_eviction(monkeypatch) -> None:
+    from contextlib import contextmanager
+
+    from b12x.preparation import _measurement
+
+    # Verify _l2_flush_fn buffer sizing on GB10 (24/32 MiB L2) and SM120 (96 MiB L2).
+    allocated = []
+    real_ones = torch.ones
+    real_empty = torch.empty
+
+    def fake_ones(size, *, dtype, device):
+        allocated.append((size * 4, dtype, device))
+        return real_ones(1, dtype=dtype)
+
+    def fake_empty(shape, *, dtype, device):
+        return real_empty(shape, dtype=dtype)
+
+    summed = []
+
+    def fake_sum(buf, *, dim, out):
+        summed.append((buf, dim, out))
+        return out
+
+    monkeypatch.setattr(torch, "ones", fake_ones)
+    monkeypatch.setattr(torch, "empty", fake_empty)
+    monkeypatch.setattr(torch, "sum", fake_sum)
+
+    for l2_bytes, expected_flush in (
+        (24 << 20, 64 << 20),
+        (32 << 20, 64 << 20),
+        (96 << 20, 192 << 20),
+    ):
+        allocated.clear()
+        summed.clear()
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda _dev, l2=l2_bytes: SimpleNamespace(L2_cache_size=l2),
+        )
+        flush = _measurement._l2_flush_fn(torch.device("cpu"), enabled=True)
+        assert callable(flush)
+        assert allocated == [(expected_flush, torch.float32, torch.device("cpu"))]
+        flush()
+        assert len(summed) == 1
+
+    assert _measurement._l2_flush_fn(torch.device("cpu"), enabled=False) is None
+
+    # Verify _TimedCall.replay invokes eviction before produce on every timed sample.
+    events_log: list[str] = []
+
+    class _FakeEvent:
+        def __init__(self, enable_timing=False):
+            del enable_timing
+
+        def record(self, stream=None):
+            del stream
+            events_log.append("event")
+
+    class _FakeGate:
+        @contextmanager
+        def hold(self, stream):
+            del stream
+            events_log.append("gate_enter")
+            yield
+            events_log.append("gate_exit")
+
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: object())
+
+    call = SimpleNamespace(
+        benchmark_producers=(),
+        produce=lambda: events_log.append("produce"),
+        reset=None,
+        invoke=lambda: events_log.append("invoke"),
+    )
+    timer = _measurement._TimedCall(
+        call,
+        eviction=lambda: events_log.append("evict"),
+        samples=2,
+        gate=_FakeGate(),
+    )
+    events_log.clear()
+    timer.replay()
+    assert events_log == [
+        "evict",
+        "produce",
+        "gate_enter",
+        "event",
+        "invoke",
+        "event",
+        "gate_exit",
+        "evict",
+        "produce",
+        "gate_enter",
+        "event",
+        "invoke",
+        "event",
+        "gate_exit",
+    ]
 
 
 def test_gdn_prefill_window_tiles_scale_to_gb10_l2_and_preserve_sm120() -> None:
@@ -329,9 +508,9 @@ def test_gdn_prefill_window_tiles_scale_to_gb10_l2_and_preserve_sm120() -> None:
 
 
 def test_tuning_contract_versions_invalidate_prior_selection_caches() -> None:
-    assert DENSE_TUNING.candidate_contract_version >= 37
-    assert BLOCKSCALED_TUNING.candidate_contract_version >= 61
-    assert FIXED_TUNING.candidate_contract_version >= 2
+    assert DENSE_TUNING.candidate_contract_version >= 38
+    assert BLOCKSCALED_TUNING.candidate_contract_version >= 62
+    assert FIXED_TUNING.candidate_contract_version >= 3
     assert GDN_TUNING.candidate_contract_version >= 6
 
 
@@ -375,6 +554,20 @@ dense_report = {
     "evict": dense_keys(_configured_lowering(q, replace(dflt, evict_first=True), gb10)),
 }
 
+bq = DenseGemmQuery(
+    recipe="block_fp8", entry_point="gemm.mm", weight_storage="native",
+    output_dtype="bfloat16", batch=1, max_rows=8, in_features=6144,
+    out_features=5120, output_mode="provided", alpha_mode="unit", expected_m=8,
+)
+bdflt = DENSE_TUNING.default_config(bq, gb10)
+bfp8_report = {
+    "sk1": dense_keys(_configured_lowering(bq, replace(bdflt, split_k_slices=1), gb10)),
+    "sk2": dense_keys(_configured_lowering(bq, replace(bdflt, split_k_slices=2), gb10)),
+    "sk3": dense_keys(_configured_lowering(bq, replace(bdflt, split_k_slices=3), gb10)),
+    "sk4": dense_keys(_configured_lowering(bq, replace(bdflt, split_k_slices=4), gb10)),
+    "sk3_evict": dense_keys(_configured_lowering(bq, replace(bdflt, split_k_slices=3, evict_first=True), gb10)),
+}
+
 gq = GdnPrefillQuery(
     key_heads=16, value_heads=48, head_dim=128, model_dtype="bfloat16",
     state_dtype="float32", qk_l2norm=True, checkpoint_export=True,
@@ -391,7 +584,7 @@ gdn_report = {
     "gb10": gdn_keys(GDN_TUNING.default_config(gq, gb10)),
     "sm120": gdn_keys(GDN_TUNING.default_config(gq, sm120)),
 }
-print(json.dumps({"dense": dense_report, "gdn": gdn_report}))
+print(json.dumps({"dense": dense_report, "bfp8": bfp8_report, "gdn": gdn_report}))
 """
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = ""
@@ -405,5 +598,7 @@ print(json.dumps({"dense": dense_report, "gdn": gdn_report}))
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     report = json.loads(proc.stdout.strip().splitlines()[-1])
     dense_keys = {json.dumps(v) for v in report["dense"].values()}
+    bfp8_keys = {json.dumps(v) for v in report["bfp8"].values()}
     assert len(dense_keys) == 4
+    assert len(bfp8_keys) == 5
     assert report["gdn"]["gb10"] != report["gdn"]["sm120"]

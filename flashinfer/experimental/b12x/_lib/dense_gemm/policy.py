@@ -377,6 +377,15 @@ def _select_default_dense_gemm_plan(
     plan_m = expected_m if expected_m is not None else m
     if block_fp8 and _select_block_fp8_decode_slices(plan_m, n, k, sm_count) > 1:
         tile = (32, 64)
+    elif block_fp8 and _use_low_sm_dense_tactics(sm_count) and plan_m <= 8 and n > 1536:
+        # Persistent non-split low-SM decode prefers 128 columns to halve A
+        # loads unless 64 columns fills under-saturated SMs or strictly improves
+        # wave balance (e.g. N=3072 -> 48 tiles, N=14336 -> 224 tiles on 48 SMs).
+        n_tiles_128 = (n + 127) // 128
+        n_tiles_64 = (n + 63) // 64
+        eff_128 = n_tiles_128 / (((n_tiles_128 + sm_count - 1) // sm_count) * sm_count)
+        eff_64 = n_tiles_64 / (((n_tiles_64 + sm_count - 1) // sm_count) * sm_count)
+        tile = (16, 64) if (n_tiles_128 < sm_count or eff_64 > eff_128) else (16, 128)
     elif block_fp8 and not _use_low_sm_dense_tactics(sm_count) and plan_m >= 2048:
         tile = (64, 128)
     elif block_fp8 and not _use_low_sm_dense_tactics(sm_count) and 96 <= plan_m <= 128:
