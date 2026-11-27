@@ -261,6 +261,15 @@ def compile_packed(
                 sm_count=sm_count,
             )
         else:
+            chunks, num_warps, use_ptx_fp4 = _quantize.quantize_launch_config(
+                query.num_tokens,
+                query.expected_m,
+                query.padded_in_features,
+                fp4=fp4,
+                group=group,
+                sm_count=sm_count,
+                capability=capability,
+            )
             programs["quantize"] = _quantize._quantize.warmup(
                 torch.bfloat16,
                 torch.uint8 if fp4 else torch.float8_e4m3fn,
@@ -274,7 +283,7 @@ def compile_packed(
                 FP4=fp4,
                 RECIPROCAL=query.global_scale_kind == "reciprocal",
                 GROUP=group,
-                CHUNKS=16,
+                CHUNKS=chunks,
                 SWIGLU=config.fuse_swiglu,
                 PAD_SCALE_ROWS=_pad_activation_scale_rows(
                     query,
@@ -282,12 +291,13 @@ def compile_packed(
                         dense_payload
                     ),
                 ),
+                USE_PTX_FP4=use_ptx_fp4,
                 grid=(
                     query.num_tokens,
-                    triton.cdiv(query.padded_in_features // group, 16),
+                    triton.cdiv(query.padded_in_features // group, chunks),
                     1,
                 ),
-                num_warps=4,
+                num_warps=num_warps,
                 num_stages=1,
                 enable_fp_fusion=False,
             )
@@ -394,6 +404,8 @@ class _PackedExecutionState:
     short_dense: object | None = None
     iq2_lut: torch.Tensor | None = None
     tc_flags: torch.Tensor | None = None
+    quant_chunks: int = 16
+    quant_use_ptx_fp4: bool = False
 
     @property
     def owned_nbytes(self) -> int:
@@ -707,11 +719,16 @@ class _PackedExecutionState:
                 fp4,
                 q.global_scale_kind == "reciprocal",
                 group,
-                16,
+                self.quant_chunks,
                 config.fuse_swiglu,
                 _pad_activation_scale_rows(q, core.lowering),
+                self.quant_use_ptx_fp4,
             )
-            grid = (m, triton.cdiv(q.padded_in_features // group, 16), 1)
+            grid = (
+                m,
+                triton.cdiv(q.padded_in_features // group, self.quant_chunks),
+                1,
+            )
             self.programs["quantize"][grid](
                 source,
                 packed_values,
@@ -964,6 +981,21 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
                 config.split_k,
                 config.tile_n or 16,
             )
+        quant_chunks, quant_use_ptx_fp4 = 16, False
+        if config.mode != "a16" and not functional_mxfp8_quantization(query, config):
+            from . import _quantize
+
+            fp4 = query.recipe in ("nvfp4", "mxfp4")
+            group = 16 if query.recipe == "nvfp4" else 32
+            quant_chunks, _, quant_use_ptx_fp4 = _quantize.quantize_launch_config(
+                query.num_tokens,
+                query.expected_m,
+                query.padded_in_features,
+                fp4=fp4,
+                group=group,
+                sm_count=device.identity.sm_count,
+                capability=device.identity.compute_capability,
+            )
         return _PackedExecutionState(
             query,
             config,
@@ -981,6 +1013,8 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             short_core,
             lut,
             tc_flags,
+            quant_chunks,
+            quant_use_ptx_fp4,
         )
 
     return Plan(
