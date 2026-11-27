@@ -19,7 +19,11 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint32
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
-from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_nc_v4_u32
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_cs_v4_u32,
+    ld_global_nc_v4_u32,
+)
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import current_cuda_stream
@@ -33,6 +37,7 @@ from ._tensor_core import (
     _st_global_release_u32,
     _st_global_wb_v4_f32,
 )
+
 
 def dual_tc_split_k(n_a: int, n_b: int, k: int, max_rows: int) -> int:
     """Pick wave-balanced split-K for dual BF16 TC-GEMV."""
@@ -59,7 +64,9 @@ class DualBf16TCGemvKernel:
 
     def __init__(self, n_a: int, n_b: int, k: int, max_rows: int, split_k: int):
         if k <= 0 or k % 64 != 0:
-            raise ValueError("dual BF16 TC-GEMV requires K to be a positive multiple of 64")
+            raise ValueError(
+                "dual BF16 TC-GEMV requires K to be a positive multiple of 64"
+            )
         if not 1 <= max_rows <= 32:
             raise ValueError("dual BF16 TC-GEMV supports 1..32 rows")
         chunks = int(k) // 64
@@ -160,9 +167,13 @@ class DualBf16TCGemvKernel:
         first = local_tile * 16
         row_a = cutlass.min(first + group, cur_n - 1)
         row_b = cutlass.min(first + group + 8, cur_n - 1)
-        w_base = get_ptr_as_int64(w_a, Int64(0)) if is_a else get_ptr_as_int64(w_b, Int64(0))
+        w_base = (
+            get_ptr_as_int64(w_a, Int64(0)) if is_a else get_ptr_as_int64(w_b, Int64(0))
+        )
         w_stride = wa_stride if is_a else wb_stride
         x_base = get_ptr_as_int64(x, Int64(0))
+        w_row_a = w_base + Int64(row_a) * w_stride * Int64(2)
+        w_row_b = w_base + Int64(row_b) * w_stride * Int64(2)
 
         acc = cute.make_rmem_tensor((self.max_m_tiles, 4), Float32)
         for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -170,38 +181,95 @@ class DualBf16TCGemvKernel:
                 acc[mt, e] = Float32(0.0)
 
         split_chunk_base = Int32(k_split) * self.chunks_per_split
-        for step in cutlass.range_constexpr(self.chunks_per_warp):
-            chunk = split_chunk_base + warp * self.chunks_per_warp + step
-            offset = Int64(chunk * 128 + quad * 32)
-            pa = w_base + Int64(row_a) * w_stride * 2 + offset
-            pb = w_base + Int64(row_b) * w_stride * 2 + offset
-            wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-            wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
-            wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
-            wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
-            wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
-            wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
-            for mt in cutlass.range_constexpr(self.max_m_tiles):
-                token = cutlass.min(Int32(mt * 8) + group, rows - 1)
-                px = x_base + Int64(token) * x_stride * 2 + offset
-                x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
-                x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
-                xs = (x0, x1, x2, x3, x4, x5, x6, x7)
-                a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
-                for s in cutlass.range_constexpr(4):
-                    a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
-                        a0,
-                        a1,
-                        a2,
-                        a3,
-                        wa[2 * s],
-                        wb[2 * s],
-                        wa[2 * s + 1],
-                        wb[2 * s + 1],
-                        xs[2 * s],
-                        xs[2 * s + 1],
+        # Warps sweep contiguous 128B * warps strips of each weight row with
+        # evict-first streaming weight loads while shared activations stay
+        # cached via non-coherent loads. Two-stage pipelining overlaps step+1
+        # weight loads with MMA when max_m_tiles <= 2.
+        pipeline_weights = self.chunks_per_warp >= 2 and self.max_m_tiles <= 2
+        if cutlass.const_expr(pipeline_weights):
+            chunk0 = split_chunk_base + warp
+            offset0 = Int64(chunk0 * 128 + quad * 32)
+            wa0, wa1, wa2, wa3 = ld_global_cs_v4_u32(w_row_a + offset0)
+            wa4, wa5, wa6, wa7 = ld_global_cs_v4_u32(w_row_a + offset0 + Int64(16))
+            wb0, wb1, wb2, wb3 = ld_global_cs_v4_u32(w_row_b + offset0)
+            wb4, wb5, wb6, wb7 = ld_global_cs_v4_u32(w_row_b + offset0 + Int64(16))
+            for step in cutlass.range_constexpr(self.chunks_per_warp):
+                chunk = split_chunk_base + Int32(step * self.warps) + warp
+                offset = Int64(chunk * 128 + quad * 32)
+                if cutlass.const_expr(step + 1 < self.chunks_per_warp):
+                    next_chunk = (
+                        split_chunk_base + Int32((step + 1) * self.warps) + warp
                     )
-                acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
+                    next_offset = Int64(next_chunk * 128 + quad * 32)
+                    nwa0, nwa1, nwa2, nwa3 = ld_global_cs_v4_u32(w_row_a + next_offset)
+                    nwa4, nwa5, nwa6, nwa7 = ld_global_cs_v4_u32(
+                        w_row_a + next_offset + Int64(16)
+                    )
+                    nwb0, nwb1, nwb2, nwb3 = ld_global_cs_v4_u32(w_row_b + next_offset)
+                    nwb4, nwb5, nwb6, nwb7 = ld_global_cs_v4_u32(
+                        w_row_b + next_offset + Int64(16)
+                    )
+                wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
+                wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
+                for mt in cutlass.range_constexpr(self.max_m_tiles):
+                    token = cutlass.min(Int32(mt * 8) + group, rows - 1)
+                    px = x_base + Int64(token) * x_stride * 2 + offset
+                    x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                    x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
+                    xs = (x0, x1, x2, x3, x4, x5, x6, x7)
+                    a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
+                    for s in cutlass.range_constexpr(4):
+                        a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            wa[2 * s],
+                            wb[2 * s],
+                            wa[2 * s + 1],
+                            wb[2 * s + 1],
+                            xs[2 * s],
+                            xs[2 * s + 1],
+                        )
+                    acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
+                if cutlass.const_expr(step + 1 < self.chunks_per_warp):
+                    wa0, wa1, wa2, wa3 = nwa0, nwa1, nwa2, nwa3
+                    wa4, wa5, wa6, wa7 = nwa4, nwa5, nwa6, nwa7
+                    wb0, wb1, wb2, wb3 = nwb0, nwb1, nwb2, nwb3
+                    wb4, wb5, wb6, wb7 = nwb4, nwb5, nwb6, nwb7
+        else:
+            for step in cutlass.range_constexpr(self.chunks_per_warp):
+                chunk = split_chunk_base + Int32(step * self.warps) + warp
+                offset = Int64(chunk * 128 + quad * 32)
+                pa = w_row_a + offset
+                pb = w_row_b + offset
+                wa0, wa1, wa2, wa3 = ld_global_cs_v4_u32(pa)
+                wa4, wa5, wa6, wa7 = ld_global_cs_v4_u32(pa + Int64(16))
+                wb0, wb1, wb2, wb3 = ld_global_cs_v4_u32(pb)
+                wb4, wb5, wb6, wb7 = ld_global_cs_v4_u32(pb + Int64(16))
+                wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
+                wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
+                for mt in cutlass.range_constexpr(self.max_m_tiles):
+                    token = cutlass.min(Int32(mt * 8) + group, rows - 1)
+                    px = x_base + Int64(token) * x_stride * 2 + offset
+                    x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                    x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
+                    xs = (x0, x1, x2, x3, x4, x5, x6, x7)
+                    a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
+                    for s in cutlass.range_constexpr(4):
+                        a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                            a0,
+                            a1,
+                            a2,
+                            a3,
+                            wa[2 * s],
+                            wb[2 * s],
+                            wa[2 * s + 1],
+                            wb[2 * s + 1],
+                            xs[2 * s],
+                            xs[2 * s + 1],
+                        )
+                    acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
 
         storage = cutlass.utils.SmemAllocator().allocate(self._shared_storage_cls())
         partials = storage.partials.get_tensor(
@@ -217,10 +285,26 @@ class DualBf16TCGemvKernel:
         if cutlass.const_expr(self.split_k == 1):
             for mt in cutlass.range_constexpr(self.max_m_tiles):
                 if warp == Int32(mt % self.warps):
-                    t0 = acc[mt, 0] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
-                    t1 = acc[mt, 1] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
-                    t2 = acc[mt, 2] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
-                    t3 = acc[mt, 3] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
+                    t0 = (
+                        acc[mt, 0]
+                        if cutlass.const_expr(self.warps == 1)
+                        else Float32(0.0)
+                    )
+                    t1 = (
+                        acc[mt, 1]
+                        if cutlass.const_expr(self.warps == 1)
+                        else Float32(0.0)
+                    )
+                    t2 = (
+                        acc[mt, 2]
+                        if cutlass.const_expr(self.warps == 1)
+                        else Float32(0.0)
+                    )
+                    t3 = (
+                        acc[mt, 3]
+                        if cutlass.const_expr(self.warps == 1)
+                        else Float32(0.0)
+                    )
                     if cutlass.const_expr(self.warps > 1):
                         for w in cutlass.range_constexpr(self.warps):
                             pbase = ((mt * self.warps + w) * _LANES + lane) * 4
@@ -235,14 +319,22 @@ class DualBf16TCGemvKernel:
                     if is_a:
                         if f_lo < cur_n:
                             if r0 < rows:
-                                out_a[Int64(r0) * oa_stride + Int64(f_lo)] = t0.to(BFloat16)
+                                out_a[Int64(r0) * oa_stride + Int64(f_lo)] = t0.to(
+                                    BFloat16
+                                )
                             if r1 < rows:
-                                out_a[Int64(r1) * oa_stride + Int64(f_lo)] = t1.to(BFloat16)
+                                out_a[Int64(r1) * oa_stride + Int64(f_lo)] = t1.to(
+                                    BFloat16
+                                )
                         if f_hi < cur_n:
                             if r0 < rows:
-                                out_a[Int64(r0) * oa_stride + Int64(f_hi)] = t2.to(BFloat16)
+                                out_a[Int64(r0) * oa_stride + Int64(f_hi)] = t2.to(
+                                    BFloat16
+                                )
                             if r1 < rows:
-                                out_a[Int64(r1) * oa_stride + Int64(f_hi)] = t3.to(BFloat16)
+                                out_a[Int64(r1) * oa_stride + Int64(f_hi)] = t3.to(
+                                    BFloat16
+                                )
                     else:
                         if f_lo < cur_n:
                             if r0 < rows:
@@ -260,10 +352,26 @@ class DualBf16TCGemvKernel:
             sbase = (Int64(n_tile) * self.split_k + Int64(k_split)) * tile_elems
             for mt in cutlass.range_constexpr(self.max_m_tiles):
                 if warp == Int32(mt % self.warps):
-                    t0 = acc[mt, 0] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
-                    t1 = acc[mt, 1] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
-                    t2 = acc[mt, 2] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
-                    t3 = acc[mt, 3] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
+                    t0 = (
+                        acc[mt, 0]
+                        if cutlass.const_expr(self.warps == 1)
+                        else Float32(0.0)
+                    )
+                    t1 = (
+                        acc[mt, 1]
+                        if cutlass.const_expr(self.warps == 1)
+                        else Float32(0.0)
+                    )
+                    t2 = (
+                        acc[mt, 2]
+                        if cutlass.const_expr(self.warps == 1)
+                        else Float32(0.0)
+                    )
+                    t3 = (
+                        acc[mt, 3]
+                        if cutlass.const_expr(self.warps == 1)
+                        else Float32(0.0)
+                    )
                     if cutlass.const_expr(self.warps > 1):
                         for w in cutlass.range_constexpr(self.warps):
                             pbase = ((mt * self.warps + w) * _LANES + lane) * 4
@@ -271,7 +379,9 @@ class DualBf16TCGemvKernel:
                             t1 = t1 + partials[pbase + 1]
                             t2 = t2 + partials[pbase + 2]
                             t3 = t3 + partials[pbase + 3]
-                    vaddr = scratch_base + (sbase + Int64((mt * _LANES + lane) * 4)) * Int64(4)
+                    vaddr = scratch_base + (
+                        sbase + Int64((mt * _LANES + lane) * 4)
+                    ) * Int64(4)
                     _st_global_wb_v4_f32(vaddr, t0, t1, t2, t3)
             cute.arch.sync_threads()
             last_flag = storage.last.get_tensor(cute.make_layout((1,)))
@@ -292,10 +402,9 @@ class DualBf16TCGemvKernel:
                         s3 = Float32(0.0)
                         lane_off = Int64((mt * _LANES + lane) * 4)
                         for sp in cutlass.range_constexpr(self.split_k):
-                            raddr = (
-                                scratch_base
-                                + (tbase + Int64(sp) * tile_elems + lane_off) * Int64(4)
-                            )
+                            raddr = scratch_base + (
+                                tbase + Int64(sp) * tile_elems + lane_off
+                            ) * Int64(4)
                             v0, v1, v2, v3 = _ld_global_cg_v4_f32(raddr)
                             s0 = s0 + v0
                             s1 = s1 + v1
@@ -308,14 +417,22 @@ class DualBf16TCGemvKernel:
                         if is_a:
                             if f_lo < cur_n:
                                 if r0 < rows:
-                                    out_a[Int64(r0) * oa_stride + Int64(f_lo)] = s0.to(BFloat16)
+                                    out_a[Int64(r0) * oa_stride + Int64(f_lo)] = s0.to(
+                                        BFloat16
+                                    )
                                 if r1 < rows:
-                                    out_a[Int64(r1) * oa_stride + Int64(f_lo)] = s1.to(BFloat16)
+                                    out_a[Int64(r1) * oa_stride + Int64(f_lo)] = s1.to(
+                                        BFloat16
+                                    )
                             if f_hi < cur_n:
                                 if r0 < rows:
-                                    out_a[Int64(r0) * oa_stride + Int64(f_hi)] = s2.to(BFloat16)
+                                    out_a[Int64(r0) * oa_stride + Int64(f_hi)] = s2.to(
+                                        BFloat16
+                                    )
                                 if r1 < rows:
-                                    out_a[Int64(r1) * oa_stride + Int64(f_hi)] = s3.to(BFloat16)
+                                    out_a[Int64(r1) * oa_stride + Int64(f_hi)] = s3.to(
+                                        BFloat16
+                                    )
                         else:
                             if f_lo < cur_n:
                                 if r0 < rows:
@@ -342,7 +459,9 @@ def compile_dual_tc_projection(
     k: int,
 ):
     max_m_tiles = (int(max_rows) + 7) // 8
-    kernel = DualBf16TCGemvKernel(n_a, n_b, k, max_rows=max_m_tiles * 8, split_k=split_k)
+    kernel = DualBf16TCGemvKernel(
+        n_a, n_b, k, max_rows=max_m_tiles * 8, split_k=split_k
+    )
     key = (max_m_tiles, int(split_k), int(n_a), int(n_b), int(k))
     fake_x = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
     fake_wa = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
@@ -369,7 +488,7 @@ def compile_dual_tc_projection(
             Int64(n_b),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.dual_tc_multirow", 1, key
+                "gemm.bf16_projection.dual_tc_multirow", 2, key
             ),
         )
 
@@ -378,13 +497,45 @@ def compile_dual_tc_projection(
             run_compiled(
                 raw,
                 (
-                    make_ptr(BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                    make_ptr(BFloat16, w_a.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                    make_ptr(BFloat16, w_b.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                    make_ptr(BFloat16, out_a.data_ptr(), cute.AddressSpace.gmem, assumed_align=2),
-                    make_ptr(Float32, out_b.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
-                    make_ptr(Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                    make_ptr(Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4),
+                    make_ptr(
+                        BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        w_a.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        w_b.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        out_a.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=2,
+                    ),
+                    make_ptr(
+                        Float32,
+                        out_b.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    ),
+                    make_ptr(
+                        Float32,
+                        scratch.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        Uint32,
+                        flags.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=4,
+                    ),
                     Int32(x.shape[0]),
                     Int64(x.stride(0)),
                     Int64(w_a.stride(0)),

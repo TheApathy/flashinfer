@@ -23,7 +23,11 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
-from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_nc_v4_u32
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_cs_v4_u32,
+    ld_global_nc_v4_u32,
+)
 from b12x._lib.intrinsics.mma import bf16_mma_m16n8k16_f32
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import current_cuda_stream
@@ -35,7 +39,9 @@ TC_K_MULTIPLE = 32
 TC_SPLIT_K_VALUES = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 28, 56)
 _LANES = 32
 
-_TC_SPLITK_BUFFERS: dict[tuple[int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_TC_SPLITK_BUFFERS: dict[
+    tuple[int, int, int, int, int], tuple[torch.Tensor, torch.Tensor]
+] = {}
 
 
 def tc_chunk_k(k: int) -> int:
@@ -131,7 +137,10 @@ def _atomic_add_gpu_u32(addr: Int64, val: Uint32, *, loc=None, ip=None) -> Uint3
     return Uint32(
         llvm.inline_asm(
             T.i32(),
-            [Int64(addr).ir_value(loc=loc, ip=ip), Uint32(val).ir_value(loc=loc, ip=ip)],
+            [
+                Int64(addr).ir_value(loc=loc, ip=ip),
+                Uint32(val).ir_value(loc=loc, ip=ip),
+            ],
             "atom.acq_rel.gpu.global.add.u32 $0, [$1], $2;",
             "=r,l,r",
             has_side_effects=True,
@@ -256,6 +265,8 @@ class TensorCoreGemvKernel:
         row_b = cutlass.min(first + group + 8, Int32(self.n - 1))
         weight_base = get_ptr_as_int64(weight, Int64(0))
         x_base = get_ptr_as_int64(x, Int64(0))
+        w_row_a = weight_base + Int64(row_a) * weight_stride * Int64(2)
+        w_row_b = weight_base + Int64(row_b) * weight_stride * Int64(2)
 
         acc = cute.make_rmem_tensor((self.max_m_tiles, 4), Float32)
         for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -263,67 +274,177 @@ class TensorCoreGemvKernel:
                 acc[mt, e] = Float32(0.0)
 
         split_chunk_base = Int32(k_split) * self.chunks_per_split
-        for step in cutlass.range_constexpr(self.chunks_per_warp):
-            chunk = split_chunk_base + warp * self.chunks_per_warp + step
-            if cutlass.const_expr(self.chunk_k == 64):
-                offset = Int64(chunk * 128 + quad * 32)
-                pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
-                pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-                wa4, wa5, wa6, wa7 = ld_global_nc_v4_u32(pa + Int64(16))
-                wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
-                wb4, wb5, wb6, wb7 = ld_global_nc_v4_u32(pb + Int64(16))
-                wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
-                wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
-                for mt in cutlass.range_constexpr(self.max_m_tiles):
-                    token = cutlass.min(Int32(mt * 8) + group, rows - 1)
-                    px = x_base + Int64(token) * x_stride * 2 + offset
-                    x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
-                    x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
-                    xs = (x0, x1, x2, x3, x4, x5, x6, x7)
-                    a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
-                    for s in cutlass.range_constexpr(4):
-                        a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
-                            a0,
-                            a1,
-                            a2,
-                            a3,
-                            wa[2 * s],
-                            wb[2 * s],
-                            wa[2 * s + 1],
-                            wb[2 * s + 1],
-                            xs[2 * s],
-                            xs[2 * s + 1],
+        # Warps sweep contiguous weight strips (128B * warps for chunk_k=64,
+        # 64B * warps for chunk_k=32) with evict-first streaming weight loads
+        # while shared activation rows stay cached via non-coherent loads.
+        # Two-stage weight pipelining overlaps step+1 DRAM latency with MMA
+        # when max_m_tiles <= 2; larger M tiles stay single-stage to avoid
+        # register pressure cliffs and spills.
+        pipeline_weights = self.chunks_per_warp >= 2 and self.max_m_tiles <= 2
+        if cutlass.const_expr(self.chunk_k == 64):
+            if cutlass.const_expr(pipeline_weights):
+                chunk0 = split_chunk_base + warp
+                offset0 = Int64(chunk0 * 128 + quad * 32)
+                wa0, wa1, wa2, wa3 = ld_global_cs_v4_u32(w_row_a + offset0)
+                wa4, wa5, wa6, wa7 = ld_global_cs_v4_u32(w_row_a + offset0 + Int64(16))
+                wb0, wb1, wb2, wb3 = ld_global_cs_v4_u32(w_row_b + offset0)
+                wb4, wb5, wb6, wb7 = ld_global_cs_v4_u32(w_row_b + offset0 + Int64(16))
+                for step in cutlass.range_constexpr(self.chunks_per_warp):
+                    chunk = split_chunk_base + Int32(step * self.warps) + warp
+                    offset = Int64(chunk * 128 + quad * 32)
+                    if cutlass.const_expr(step + 1 < self.chunks_per_warp):
+                        next_chunk = (
+                            split_chunk_base + Int32((step + 1) * self.warps) + warp
                         )
-                    acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
+                        next_offset = Int64(next_chunk * 128 + quad * 32)
+                        nwa0, nwa1, nwa2, nwa3 = ld_global_cs_v4_u32(
+                            w_row_a + next_offset
+                        )
+                        nwa4, nwa5, nwa6, nwa7 = ld_global_cs_v4_u32(
+                            w_row_a + next_offset + Int64(16)
+                        )
+                        nwb0, nwb1, nwb2, nwb3 = ld_global_cs_v4_u32(
+                            w_row_b + next_offset
+                        )
+                        nwb4, nwb5, nwb6, nwb7 = ld_global_cs_v4_u32(
+                            w_row_b + next_offset + Int64(16)
+                        )
+                    wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
+                    wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
+                    for mt in cutlass.range_constexpr(self.max_m_tiles):
+                        token = cutlass.min(Int32(mt * 8) + group, rows - 1)
+                        px = x_base + Int64(token) * x_stride * 2 + offset
+                        x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                        x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
+                        xs = (x0, x1, x2, x3, x4, x5, x6, x7)
+                        a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
+                        for s in cutlass.range_constexpr(4):
+                            a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                                a0,
+                                a1,
+                                a2,
+                                a3,
+                                wa[2 * s],
+                                wb[2 * s],
+                                wa[2 * s + 1],
+                                wb[2 * s + 1],
+                                xs[2 * s],
+                                xs[2 * s + 1],
+                            )
+                        acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
+                    if cutlass.const_expr(step + 1 < self.chunks_per_warp):
+                        wa0, wa1, wa2, wa3 = nwa0, nwa1, nwa2, nwa3
+                        wa4, wa5, wa6, wa7 = nwa4, nwa5, nwa6, nwa7
+                        wb0, wb1, wb2, wb3 = nwb0, nwb1, nwb2, nwb3
+                        wb4, wb5, wb6, wb7 = nwb4, nwb5, nwb6, nwb7
             else:
-                offset = Int64(chunk * 64 + quad * 16)
-                pa = weight_base + Int64(row_a) * weight_stride * 2 + offset
-                pb = weight_base + Int64(row_b) * weight_stride * 2 + offset
-                wa0, wa1, wa2, wa3 = ld_global_nc_v4_u32(pa)
-                wb0, wb1, wb2, wb3 = ld_global_nc_v4_u32(pb)
-                wa = (wa0, wa1, wa2, wa3)
-                wb = (wb0, wb1, wb2, wb3)
-                for mt in cutlass.range_constexpr(self.max_m_tiles):
-                    token = cutlass.min(Int32(mt * 8) + group, rows - 1)
-                    px = x_base + Int64(token) * x_stride * 2 + offset
-                    x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
-                    xs = (x0, x1, x2, x3)
-                    a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
-                    for s in cutlass.range_constexpr(2):
-                        a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
-                            a0,
-                            a1,
-                            a2,
-                            a3,
-                            wa[2 * s],
-                            wb[2 * s],
-                            wa[2 * s + 1],
-                            wb[2 * s + 1],
-                            xs[2 * s],
-                            xs[2 * s + 1],
+                for step in cutlass.range_constexpr(self.chunks_per_warp):
+                    chunk = split_chunk_base + Int32(step * self.warps) + warp
+                    offset = Int64(chunk * 128 + quad * 32)
+                    pa = w_row_a + offset
+                    pb = w_row_b + offset
+                    wa0, wa1, wa2, wa3 = ld_global_cs_v4_u32(pa)
+                    wa4, wa5, wa6, wa7 = ld_global_cs_v4_u32(pa + Int64(16))
+                    wb0, wb1, wb2, wb3 = ld_global_cs_v4_u32(pb)
+                    wb4, wb5, wb6, wb7 = ld_global_cs_v4_u32(pb + Int64(16))
+                    wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
+                    wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
+                    for mt in cutlass.range_constexpr(self.max_m_tiles):
+                        token = cutlass.min(Int32(mt * 8) + group, rows - 1)
+                        px = x_base + Int64(token) * x_stride * 2 + offset
+                        x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                        x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
+                        xs = (x0, x1, x2, x3, x4, x5, x6, x7)
+                        a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
+                        for s in cutlass.range_constexpr(4):
+                            a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                                a0,
+                                a1,
+                                a2,
+                                a3,
+                                wa[2 * s],
+                                wb[2 * s],
+                                wa[2 * s + 1],
+                                wb[2 * s + 1],
+                                xs[2 * s],
+                                xs[2 * s + 1],
+                            )
+                        acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
+        else:
+            if cutlass.const_expr(pipeline_weights):
+                chunk0 = split_chunk_base + warp
+                offset0 = Int64(chunk0 * 64 + quad * 16)
+                wa0, wa1, wa2, wa3 = ld_global_cs_v4_u32(w_row_a + offset0)
+                wb0, wb1, wb2, wb3 = ld_global_cs_v4_u32(w_row_b + offset0)
+                for step in cutlass.range_constexpr(self.chunks_per_warp):
+                    chunk = split_chunk_base + Int32(step * self.warps) + warp
+                    offset = Int64(chunk * 64 + quad * 16)
+                    if cutlass.const_expr(step + 1 < self.chunks_per_warp):
+                        next_chunk = (
+                            split_chunk_base + Int32((step + 1) * self.warps) + warp
                         )
-                    acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
+                        next_offset = Int64(next_chunk * 64 + quad * 16)
+                        nwa0, nwa1, nwa2, nwa3 = ld_global_cs_v4_u32(
+                            w_row_a + next_offset
+                        )
+                        nwb0, nwb1, nwb2, nwb3 = ld_global_cs_v4_u32(
+                            w_row_b + next_offset
+                        )
+                    wa = (wa0, wa1, wa2, wa3)
+                    wb = (wb0, wb1, wb2, wb3)
+                    for mt in cutlass.range_constexpr(self.max_m_tiles):
+                        token = cutlass.min(Int32(mt * 8) + group, rows - 1)
+                        px = x_base + Int64(token) * x_stride * 2 + offset
+                        x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                        xs = (x0, x1, x2, x3)
+                        a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
+                        for s in cutlass.range_constexpr(2):
+                            a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                                a0,
+                                a1,
+                                a2,
+                                a3,
+                                wa[2 * s],
+                                wb[2 * s],
+                                wa[2 * s + 1],
+                                wb[2 * s + 1],
+                                xs[2 * s],
+                                xs[2 * s + 1],
+                            )
+                        acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
+                    if cutlass.const_expr(step + 1 < self.chunks_per_warp):
+                        wa0, wa1, wa2, wa3 = nwa0, nwa1, nwa2, nwa3
+                        wb0, wb1, wb2, wb3 = nwb0, nwb1, nwb2, nwb3
+            else:
+                for step in cutlass.range_constexpr(self.chunks_per_warp):
+                    chunk = split_chunk_base + Int32(step * self.warps) + warp
+                    offset = Int64(chunk * 64 + quad * 16)
+                    pa = w_row_a + offset
+                    pb = w_row_b + offset
+                    wa0, wa1, wa2, wa3 = ld_global_cs_v4_u32(pa)
+                    wb0, wb1, wb2, wb3 = ld_global_cs_v4_u32(pb)
+                    wa = (wa0, wa1, wa2, wa3)
+                    wb = (wb0, wb1, wb2, wb3)
+                    for mt in cutlass.range_constexpr(self.max_m_tiles):
+                        token = cutlass.min(Int32(mt * 8) + group, rows - 1)
+                        px = x_base + Int64(token) * x_stride * 2 + offset
+                        x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
+                        xs = (x0, x1, x2, x3)
+                        a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
+                        for s in cutlass.range_constexpr(2):
+                            a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                                a0,
+                                a1,
+                                a2,
+                                a3,
+                                wa[2 * s],
+                                wb[2 * s],
+                                wa[2 * s + 1],
+                                wb[2 * s + 1],
+                                xs[2 * s],
+                                xs[2 * s + 1],
+                            )
+                        acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
 
         storage = cutlass.utils.SmemAllocator().allocate(self._shared_storage_cls())
         partials = storage.partials.get_tensor(
@@ -365,10 +486,26 @@ class TensorCoreGemvKernel:
             sbase = (Int64(n_tile) * self.split_k + Int64(k_split)) * tile_elems
             for mt in cutlass.range_constexpr(self.max_m_tiles):
                 if warp == Int32(mt % self.warps):
-                    t0 = acc[mt, 0] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
-                    t1 = acc[mt, 1] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
-                    t2 = acc[mt, 2] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
-                    t3 = acc[mt, 3] if cutlass.const_expr(self.warps == 1) else Float32(0.0)
+                    t0 = (
+                        acc[mt, 0]
+                        if cutlass.const_expr(self.warps == 1)
+                        else Float32(0.0)
+                    )
+                    t1 = (
+                        acc[mt, 1]
+                        if cutlass.const_expr(self.warps == 1)
+                        else Float32(0.0)
+                    )
+                    t2 = (
+                        acc[mt, 2]
+                        if cutlass.const_expr(self.warps == 1)
+                        else Float32(0.0)
+                    )
+                    t3 = (
+                        acc[mt, 3]
+                        if cutlass.const_expr(self.warps == 1)
+                        else Float32(0.0)
+                    )
                     if cutlass.const_expr(self.warps > 1):
                         for w in cutlass.range_constexpr(self.warps):
                             pbase = ((mt * self.warps + w) * _LANES + lane) * 4
@@ -376,7 +513,9 @@ class TensorCoreGemvKernel:
                             t1 = t1 + partials[pbase + 1]
                             t2 = t2 + partials[pbase + 2]
                             t3 = t3 + partials[pbase + 3]
-                    vaddr = scratch_base + (sbase + Int64((mt * _LANES + lane) * 4)) * Int64(4)
+                    vaddr = scratch_base + (
+                        sbase + Int64((mt * _LANES + lane) * 4)
+                    ) * Int64(4)
                     _st_global_wb_v4_f32(vaddr, t0, t1, t2, t3)
             cute.arch.sync_threads()
             last_flag = storage.last.get_tensor(cute.make_layout((1,)))
@@ -397,10 +536,9 @@ class TensorCoreGemvKernel:
                         s3 = Float32(0.0)
                         lane_off = Int64((mt * _LANES + lane) * 4)
                         for sp in cutlass.range_constexpr(self.split_k):
-                            raddr = (
-                                scratch_base
-                                + (tbase + Int64(sp) * tile_elems + lane_off) * Int64(4)
-                            )
+                            raddr = scratch_base + (
+                                tbase + Int64(sp) * tile_elems + lane_off
+                            ) * Int64(4)
                             v0, v1, v2, v3 = _ld_global_cg_v4_f32(raddr)
                             s0 = s0 + v0
                             s1 = s1 + v1
@@ -412,14 +550,22 @@ class TensorCoreGemvKernel:
                         r1 = r0 + 1
                         if f_lo < self.n:
                             if r0 < rows:
-                                output[Int64(r0) * output_stride + Int64(f_lo)] = s0.to(result_dtype)
+                                output[Int64(r0) * output_stride + Int64(f_lo)] = s0.to(
+                                    result_dtype
+                                )
                             if r1 < rows:
-                                output[Int64(r1) * output_stride + Int64(f_lo)] = s1.to(result_dtype)
+                                output[Int64(r1) * output_stride + Int64(f_lo)] = s1.to(
+                                    result_dtype
+                                )
                         if f_hi < self.n:
                             if r0 < rows:
-                                output[Int64(r0) * output_stride + Int64(f_hi)] = s2.to(result_dtype)
+                                output[Int64(r0) * output_stride + Int64(f_hi)] = s2.to(
+                                    result_dtype
+                                )
                             if r1 < rows:
-                                output[Int64(r1) * output_stride + Int64(f_hi)] = s3.to(result_dtype)
+                                output[Int64(r1) * output_stride + Int64(f_hi)] = s3.to(
+                                    result_dtype
+                                )
                 cute.arch.sync_threads()
                 if Int32(thread) == 0:
                     _st_global_release_u32(flag_addr, Uint32(0))
@@ -459,29 +605,47 @@ def compile_tc_projection(
             Int64(n),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.tc_multirow", 2, key
+                "gemm.bf16_projection.tc_multirow", 3, key
             ),
         )
 
     def run(x, weight, out, bias=None, *, scratch=None, flags=None):
         del bias
         sc_ptr = (
-            make_ptr(Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
+            make_ptr(
+                Float32, scratch.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+            )
             if scratch is not None
-            else make_ptr(Float32, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
+            else make_ptr(
+                Float32, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            )
         )
         fl_ptr = (
             make_ptr(Uint32, flags.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
             if flags is not None
-            else make_ptr(Uint32, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
+            else make_ptr(
+                Uint32, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+            )
         )
         with torch.cuda.device(ordinal):
             run_compiled(
                 raw,
                 (
-                    make_ptr(BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                    make_ptr(BFloat16, weight.data_ptr(), cute.AddressSpace.gmem, assumed_align=16),
-                    make_ptr(ct_y, out.data_ptr(), cute.AddressSpace.gmem, assumed_align=y_type.itemsize),
+                    make_ptr(
+                        BFloat16, x.data_ptr(), cute.AddressSpace.gmem, assumed_align=16
+                    ),
+                    make_ptr(
+                        BFloat16,
+                        weight.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=16,
+                    ),
+                    make_ptr(
+                        ct_y,
+                        out.data_ptr(),
+                        cute.AddressSpace.gmem,
+                        assumed_align=y_type.itemsize,
+                    ),
                     sc_ptr,
                     fl_ptr,
                     Int32(x.shape[0]),
