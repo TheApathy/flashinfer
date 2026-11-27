@@ -440,6 +440,22 @@ def knob_values(query):
         and query.output_mode == "provided"
         and query.alpha_mode == "unit"
     )
+    small_nvfp4_decode = (
+        query.recipe == "nvfp4" and query.batch == 1 and query.max_rows <= 16
+    )
+    small_evict_first = (
+        query.batch == 1
+        and query.max_rows <= 16
+        and query.recipe in ("nvfp4", "block_fp8")
+    )
+    if query.recipe in ("mxfp8", "block_fp8"):
+        split_k_values = (1, 2, 4)
+    elif small_nvfp4_decode:
+        split_k_values = (
+            (1, 2, 4) if "_split_k_slices_override" in query.overrides else (None, 2, 4)
+        )
+    else:
+        split_k_values = (None,)
     return dict(
         backend=("cutedsl",),
         tile_m=(16, 32, 64, 128),
@@ -455,13 +471,15 @@ def knob_values(query):
         swap_ab=(False, True)
         if query.recipe in ("nvfp4", "mxfp8", "tensor_fp8")
         else (False,),
-        split_k_slices=(1, 2, 4) if query.recipe in ("mxfp8", "block_fp8") else (None,),
+        split_k_slices=split_k_values,
         large_m_unroll=(False, True) if fp8 and query.batch == 1 else (None,),
         target_occupancy=(1, 2, 3, 4)
         if fp4 and query.output_mode == "provided"
         else (None,),
         programmatic_serialization=(False, True) if ready_small_mxfp8 else (False,),
-        evict_first=(False, True) if ready_small_mxfp8 else (False,),
+        evict_first=(False, True)
+        if (ready_small_mxfp8 or small_evict_first)
+        else (False,),
     )
 
 
@@ -533,7 +551,7 @@ def validate_config(query, config, device):
             "programmatic MXFP8 launch requires unswapped BK128 TMA and FP32 split-K partials"
         )
     if config.evict_first and (config.load_path != "tma" or config.swap_ab):
-        raise ValueError("evict-first MXFP8 launch requires unswapped TMA")
+        raise ValueError("evict-first RHS TMA launch requires unswapped TMA")
     selected_options = launch_options(query, config)
     for name, value in query.overrides.items():
         if selected_options.get(name) != value:
@@ -601,14 +619,16 @@ def validate_config(query, config, device):
             config.tile_k, (config.tile_m, config.tile_n), config.swap_ab
         )
     if config.split_k_slices is not None and config.split_k_slices > 1:
+        row_limit = 16 if query.recipe in ("mxfp8", "nvfp4") else 8
         if (
-            query.max_rows > min(16 if query.recipe == "mxfp8" else 8, config.tile_m)
+            query.max_rows > min(row_limit, config.tile_m)
             or query.batch != 1
             or config.swap_ab
+            or config.load_path != "tma"
             or query.in_features % (config.tile_k * config.split_k_slices)
         ):
             raise ValueError(
-                "dense GEMM split-K requires unswapped single-batch decode and divisible K"
+                "dense GEMM split-K requires unswapped single-batch TMA decode and divisible K"
             )
         if (
             config.split_k_slices == 4
@@ -670,7 +690,10 @@ def default_config(query, device):
         load_path=p.load_path,
         swap_ab=p.swap_ab,
         split_k_slices=p.policy.split_k_slices
-        if query.recipe in ("mxfp8", "block_fp8")
+        if (
+            query.recipe in ("mxfp8", "block_fp8")
+            or "_split_k_slices_override" in query.overrides
+        )
         else None,
         large_m_unroll=p.policy.large_m_unroll if fp8 and query.batch == 1 else None,
         target_occupancy=occupancy,
@@ -733,20 +756,56 @@ def _parameters(query, device):
 
     def dependent_loads(p):
         return (
-            not p["programmatic_serialization"]
-            or (
-                p["load_path"] == "tma"
-                and not p["swap_ab"]
-                and (
-                    p["split_k_slices"] == 1
-                    or (
-                        p["split_k_slices"] in (2, 4)
-                        and not query.allow_bf16_atomic_reduction
+            (
+                not p["programmatic_serialization"]
+                or (
+                    p["load_path"] == "tma"
+                    and not p["swap_ab"]
+                    and (
+                        p["split_k_slices"] == 1
+                        or (
+                            p["split_k_slices"] in (2, 4)
+                            and not query.allow_bf16_atomic_reduction
+                        )
                     )
+                    and p["tile_k"] == 128
                 )
-                and p["tile_k"] == 128
             )
-        ) and (not p["evict_first"] or (p["load_path"] == "tma" and not p["swap_ab"]))
+            and (not p["evict_first"] or (p["load_path"] == "tma" and not p["swap_ab"]))
+            and (
+                p["split_k_slices"] is None
+                or p["split_k_slices"] <= 1
+                or (p["load_path"] == "tma" and not p["swap_ab"])
+            )
+        )
+
+    sm_count = (
+        query.sm_count
+        if query.sm_count is not None
+        else (None if device is None else device.sm_count)
+    )
+
+    def nvfp4_evict_first_occupancy(p):
+        # Occupancy > 1 already sets a streaming L2 cache policy on RHS TMA loads.
+        return (
+            query.recipe != "nvfp4"
+            or not p["evict_first"]
+            or p["target_occupancy"] in (None, 1)
+        )
+
+    def nvfp4_split_k_regime(p):
+        if (
+            query.recipe != "nvfp4"
+            or p["split_k_slices"] is None
+            or p["split_k_slices"] <= 1
+        ):
+            return True
+        if p["target_occupancy"] not in (None, 1, 2):
+            return False
+        if sm_count is None:
+            return True
+        n_tiles = (query.out_features + p["tile_n"] - 1) // p["tile_n"]
+        return n_tiles < 3 * sm_count
 
     constrained = not query.overrides and query.batch == 1
     return ParameterSpace.create(
@@ -756,7 +815,13 @@ def _parameters(query, device):
         predicates=(dependent_loads, short_unswapped_async, bounded_prefill_k_tile)
         if constrained
         else (dependent_loads,),
-        efficiency_predicates=(bounded_row_padding, narrow_output_swap, reuse_rows)
+        efficiency_predicates=(
+            bounded_row_padding,
+            narrow_output_swap,
+            reuse_rows,
+            nvfp4_evict_first_occupancy,
+            nvfp4_split_k_regime,
+        )
         if constrained
         else (),
     )
@@ -782,7 +847,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=36,
+    candidate_contract_version=37,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

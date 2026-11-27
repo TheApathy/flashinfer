@@ -356,10 +356,10 @@ def _projection_workspace_bytes(query, config, device):
 
 
 def _quantized_workspace_slices(query, config, device):
-    if config.dense_config is not None:
-        return config.dense_config["split_k_slices"] or 1
     if query.codegen["split_k_atomic"] and query.allow_bf16_atomic_reduction:
         return 1
+    if config.dense_config is not None:
+        return config.dense_config["split_k_slices"] or 1
     from b12x.gemm._preparation import _default_lowering
 
     inner = quantized_query(query, expected_m=quantized_expected_m(query))
@@ -1067,7 +1067,7 @@ def _query_bf16_from_call(
 
 
 def _fixed_lowering(query, device):
-    from b12x.gemm._preparation import _default_lowering
+    from b12x.gemm._preparation import _default_lowering, _lower_query
     from b12x.gemm._tuning import DenseGemmQuery
     from ._linear import _use_block_fp8_recipe
 
@@ -1099,6 +1099,10 @@ def _fixed_lowering(query, device):
         alpha_mode=query.alpha_mode,
         expected_m=expected_m,
     )
+    if use_block:
+        # One-pass decode weights exceed low-SM L2 capacity; stream RHS tiles
+        # with L2::evict_first so activations and atomic partials stay resident.
+        return _lower_query(inner, device.identity, {"_evict_first": True}), use_block
     return _default_lowering(inner, device.identity), use_block
 
 

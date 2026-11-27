@@ -1,0 +1,409 @@
+"""CPU lowering, candidate-space, and program-identity tests for low-SM Blackwell GEMM and GDN prefill."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import json
+import os
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from b12x._lib.dense_gemm.compile import _DenseGemmLaunch, _dense_gemm_target_occupancy
+from b12x._lib.utils.dtypes import get_cutlass_dtype
+from b12x.gemm._preparation import _configured_lowering
+from b12x.gemm._tuning import DenseGemmQuery, TUNING as DENSE_TUNING
+from b12x.gemm.blockscaled._preparation import _fixed_lowering
+from b12x.gemm.blockscaled._tuning import (
+    BlockscaledQuery,
+    FIXED_TUNING,
+    FixedBlockscaledQuery,
+    TUNING as BLOCKSCALED_TUNING,
+)
+from b12x.preparation import DeviceIdentity
+from b12x.sequence._shared.delta_prefill.workspace import (
+    LOW_SM_WINDOW_BYTES_BUDGET,
+    WINDOW_BYTES_BUDGET,
+    default_window_tiles,
+    window_bytes_budget,
+)
+from b12x.sequence.gdn_prefill._tuning import GdnPrefillQuery, TUNING as GDN_TUNING
+
+GB10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+SM120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+
+
+@pytest.fixture(autouse=True)
+def _reject_cuda_init(monkeypatch):
+    def _fail():
+        pytest.fail("host lowering tests must not initialize CUDA")
+
+    monkeypatch.setattr(torch.cuda, "_lazy_init", _fail)
+
+
+@pytest.mark.parametrize(
+    "name,out_features,in_features",
+    (
+        ("out_proj", 5120, 6144),
+        ("in_proj_qkv", 10240, 5120),
+        ("k_proj", 1024, 5120),
+        ("v_proj", 1024, 5120),
+    ),
+)
+def test_fixed_lowering_tensor_fp8_m8_gb10_selects_four_way_split_k(
+    name: str,
+    out_features: int,
+    in_features: int,
+) -> None:
+    del name
+    query = FixedBlockscaledQuery(
+        recipe="tensor_fp8",
+        call_kind="packed",
+        max_rows=8,
+        in_features=in_features,
+        padded_in_features=in_features,
+        out_features=out_features,
+        input_dtype="float8_e4m3fn",
+        output_dtype="bfloat16",
+        expected_m=8,
+    )
+    lowering, use_block = _fixed_lowering(query, SimpleNamespace(identity=GB10))
+
+    assert use_block is True
+    assert lowering.block_fp8 is True
+    assert lowering.mma_tiler_mn == (32, 64)
+    assert lowering.policy.split_k_slices == 4
+    assert lowering.policy.split_k_atomic_bf16 is True
+    assert lowering.evict_first is True
+
+
+def test_fixed_lowering_preserves_sm120_tensor_fp8_route() -> None:
+    query = FixedBlockscaledQuery(
+        recipe="tensor_fp8",
+        call_kind="packed",
+        max_rows=8,
+        in_features=6144,
+        padded_in_features=6144,
+        out_features=5120,
+        input_dtype="float8_e4m3fn",
+        output_dtype="bfloat16",
+        expected_m=8,
+    )
+    lowering, use_block = _fixed_lowering(query, SimpleNamespace(identity=SM120))
+
+    assert use_block is False
+    assert lowering.block_fp8 is False
+    assert lowering.evict_first is False
+
+
+def _nvfp4_query(
+    m: int, n: int, k: int, *, output_dtype: str = "bfloat16"
+) -> DenseGemmQuery:
+    return DenseGemmQuery(
+        recipe="nvfp4",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype=output_dtype,
+        batch=1,
+        max_rows=m,
+        in_features=k,
+        out_features=n,
+        output_mode="provided",
+        alpha_mode="tensor",
+        expected_m=m,
+    )
+
+
+def test_nvfp4_down_proj_choices_include_split_k_and_occ1_evict_first() -> None:
+    query = _nvfp4_query(8, 5120, 17408)
+    choices = [config for _, config in DENSE_TUNING.choices(query, GB10)]
+
+    assert len(choices) <= 200
+    assert {config.split_k_slices for config in choices} == {None, 2, 4}
+
+    split_configs = [c for c in choices if c.split_k_slices in (2, 4)]
+    assert split_configs
+    assert all(c.load_path == "tma" and not c.swap_ab for c in split_configs)
+    assert all(c.target_occupancy in (1, 2) for c in split_configs)
+    assert any(c.evict_first and c.target_occupancy == 1 for c in split_configs)
+
+    # Every choice must lower cleanly and map to a unique compiled launch key.
+    compile_keys = set()
+    for config in choices:
+        lowering = _configured_lowering(query, config, GB10)
+        assert lowering.policy.split_k_slices == (config.split_k_slices or 1)
+        assert lowering.evict_first is config.evict_first
+        split = lowering.policy.split_k_slices > 1
+        atomic = split and lowering.policy.split_k_atomic_bf16
+        out_dtype = get_cutlass_dtype(
+            "float32" if split and not atomic else lowering.c_dtype
+        )
+        ab_dtype = get_cutlass_dtype(lowering.ab_dtype)
+        sf_dtype = get_cutlass_dtype(lowering.sf_dtype)
+        occupancy = lowering.target_occupancy_override or _dense_gemm_target_occupancy(
+            n=lowering.n,
+            k=lowering.k,
+            l=lowering.l,
+            ab_dtype=ab_dtype,
+            c_dtype=out_dtype,
+            tile_k=lowering.tile_k,
+            mma_tiler_mn=lowering.mma_tiler_mn,
+            cluster_shape_mn=lowering.cluster_shape_mn,
+            sm_count=lowering.sm_count,
+            load_path=lowering.load_path,
+            swap_ab=lowering.swap_ab,
+            b_tile_major=lowering.b_tile_major,
+        )
+        launch = _DenseGemmLaunch(
+            n=lowering.n,
+            k=lowering.k,
+            l=lowering.l,
+            c_l=lowering.kernel_c_l,
+            a_major="k",
+            b_major="k",
+            c_major="n",
+            ab_dtype=ab_dtype,
+            sf_dtype=sf_dtype,
+            c_dtype=out_dtype,
+            alpha_dtype=get_cutlass_dtype(lowering.alpha_dtype),
+            sf_vec_size=lowering.sf_vec_size,
+            mma_k=lowering.mma_k,
+            tile_k=lowering.tile_k,
+            mma_tiler_mn=lowering.mma_tiler_mn,
+            cluster_shape_mn=lowering.cluster_shape_mn,
+            policy=lowering.policy,
+            sm_count=lowering.sm_count,
+            sm_version="sm_120",
+            load_path=lowering.load_path,
+            swap_ab=lowering.swap_ab,
+            sfb_k_reuse=lowering.sfb_k_reuse,
+            b_tile_major=lowering.b_tile_major,
+            quantize_c=lowering.quantize_c,
+            alpha_is_one=lowering.alpha_is_one,
+            direct_sfa_live16=lowering.direct_sfa_live16,
+            direct_m1_wo_a_inputs=lowering.direct_m1_wo_a_inputs,
+            target_occupancy=occupancy,
+            plain_fp8=lowering.plain_fp8,
+            block_fp8=lowering.block_fp8,
+            programmatic_serialization=lowering.programmatic_serialization,
+            evict_first=lowering.evict_first,
+        )
+        compile_keys.add(launch.compile_key())
+    assert len(compile_keys) == len(choices)
+
+
+def test_nvfp4_gate_up_proj_choices_include_occ1_evict_first_without_explosion() -> (
+    None
+):
+    query = _nvfp4_query(8, 34816, 5120)
+    choices = [config for _, config in DENSE_TUNING.choices(query, GB10)]
+
+    assert len(choices) <= 150
+    evict_configs = [c for c in choices if c.evict_first]
+    assert evict_configs
+    assert all(c.target_occupancy == 1 for c in evict_configs)
+    assert all(c.load_path == "tma" and not c.swap_ab for c in evict_configs)
+    # Wide output already exceeds 3 * sm_count waves on GB10; default effort skips split-K.
+    assert {c.split_k_slices for c in choices} == {None}
+
+    # Blockscaled quantized search inherits the same NVFP4 candidates.
+    bs_query = BlockscaledQuery(
+        recipe="nvfp4",
+        num_tokens=8,
+        in_features=5120,
+        padded_in_features=5120,
+        out_features=34816,
+        activation_mode="quantized",
+        activation_scale_available=True,
+        output_mode="provided",
+        workspace_form="provided",
+        expected_m=8,
+    )
+    bs_choices = [config for _, config in BLOCKSCALED_TUNING.choices(bs_query, GB10)]
+    assert any(
+        c.dense_config is not None
+        and c.dense_config["evict_first"]
+        and c.dense_config["target_occupancy"] == 1
+        for c in bs_choices
+    )
+
+
+def test_nvfp4_split_k_and_evict_first_reject_invalid_configurations() -> None:
+    query = _nvfp4_query(8, 5120, 17408)
+    base = DENSE_TUNING.default_config(query, GB10)
+
+    # Non-divisible K for tile_k=512 with 4 slices (17408 % 2048 != 0).
+    with pytest.raises(ValueError, match="split-K"):
+        DENSE_TUNING.validate_config(
+            query, replace(base, tile_k=512, split_k_slices=4), GB10
+        )
+
+    # Swapped plan or cpasync cannot use split-K or evict-first.
+    with pytest.raises(ValueError):
+        DENSE_TUNING.validate_config(
+            query, replace(base, tile_n=64, swap_ab=True, split_k_slices=2), GB10
+        )
+    with pytest.raises(ValueError):
+        DENSE_TUNING.validate_config(
+            query, replace(base, load_path="cpasync", split_k_slices=2), GB10
+        )
+    with pytest.raises(ValueError, match="evict-first"):
+        DENSE_TUNING.validate_config(
+            query, replace(base, tile_n=64, swap_ab=True, evict_first=True), GB10
+        )
+
+    # M > 16 disables NVFP4 split-K and evict-first.
+    prefill = _nvfp4_query(32, 5120, 17408)
+    with pytest.raises(ValueError):
+        DENSE_TUNING.validate_config(prefill, replace(base, split_k_slices=2), GB10)
+    with pytest.raises(ValueError):
+        DENSE_TUNING.validate_config(prefill, replace(base, evict_first=True), GB10)
+
+    # FP16 output rejects atomic BF16 split-K.
+    fp16_query = _nvfp4_query(8, 5120, 17408, output_dtype="float16")
+    with pytest.raises(ValueError, match="BF16"):
+        DENSE_TUNING.validate_config(fp16_query, replace(base, split_k_slices=2), GB10)
+
+
+def test_block_fp8_small_m_choices_include_evict_first_and_split_k() -> None:
+    query = DenseGemmQuery(
+        recipe="block_fp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=8,
+        in_features=6144,
+        out_features=5120,
+        output_mode="provided",
+        alpha_mode="unit",
+        expected_m=8,
+    )
+    choices = [config for _, config in DENSE_TUNING.choices(query, GB10)]
+
+    assert {c.split_k_slices for c in choices} == {1, 2, 4}
+    assert {c.evict_first for c in choices} == {False, True}
+
+
+def test_gdn_prefill_window_tiles_scale_to_gb10_l2_and_preserve_sm120() -> None:
+    assert window_bytes_budget(sm_count=48) == LOW_SM_WINDOW_BYTES_BUDGET
+    assert window_bytes_budget(sm_count=188) == WINDOW_BYTES_BUDGET
+    assert window_bytes_budget(l2_cache_bytes=96 << 20) == 36 << 20
+    assert window_bytes_budget(l2_cache_bytes=24 << 20) == 9 << 20
+    assert window_bytes_budget(l2_cache_bytes=32 << 20) == 12 << 20
+
+    query = GdnPrefillQuery(
+        key_heads=16,
+        value_heads=48,
+        head_dim=128,
+        model_dtype="bfloat16",
+        state_dtype="float32",
+        qk_l2norm=True,
+        checkpoint_export=True,
+        max_tokens=2048,
+        max_seqs=1,
+    )
+    gb10_default = GDN_TUNING.default_config(query, GB10)
+    sm120_default = GDN_TUNING.default_config(query, SM120)
+
+    assert 12 <= gb10_default.window_tiles <= 24
+    assert sm120_default.window_tiles == default_window_tiles(48, 2048, 1)
+    assert sm120_default.window_tiles == 55
+
+    gb10_windows = {
+        c.window_tiles
+        for _, c in GDN_TUNING.choices(query, GB10)
+        if c.algorithm == "sequential"
+    }
+    sm120_windows = {
+        c.window_tiles
+        for _, c in GDN_TUNING.choices(query, SM120)
+        if c.algorithm == "sequential"
+    }
+    assert any(12 <= w <= 24 for w in gb10_windows)
+    assert gb10_default.window_tiles in gb10_windows
+    assert sm120_windows == {33, 55, 65, 129}
+
+
+def test_tuning_contract_versions_invalidate_prior_selection_caches() -> None:
+    assert DENSE_TUNING.candidate_contract_version >= 37
+    assert BLOCKSCALED_TUNING.candidate_contract_version >= 61
+    assert FIXED_TUNING.candidate_contract_version >= 2
+    assert GDN_TUNING.candidate_contract_version >= 6
+
+
+def test_offline_compile_keys_separate_new_axes() -> None:
+    probe = """
+import json, multiprocessing, os
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+from dataclasses import replace
+from b12x._lib import compile_pool
+compile_pool._initialize_worker(
+    0, (12, 1), "synthetic-gb10", "NVIDIA GB10", 48, 232448, 232448,
+    multiprocessing.get_context("spawn").Array("q", (0, 0)),
+)
+from b12x._lib.compile_pool import CompileJob, describe_compilation
+from b12x.preparation import DeviceIdentity
+from b12x.gemm._tuning import DenseGemmQuery, TUNING as DENSE_TUNING
+from b12x.gemm._preparation import _configured_lowering
+from b12x.sequence.gdn_prefill._tuning import GdnPrefillQuery, TUNING as GDN_TUNING
+
+gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell")
+
+def dense_keys(lowering):
+    job = CompileJob.create(
+        "b12x._lib.dense_gemm.preparation:_compile_dense_lowering",
+        lowering.to_dict(),
+        0,
+    )
+    return sorted([p.dialect, p.name, p.key] for p in describe_compilation(job).programs)
+
+q = DenseGemmQuery(
+    recipe="nvfp4", entry_point="gemm.mm", weight_storage="native",
+    output_dtype="bfloat16", batch=1, max_rows=8, in_features=17408,
+    out_features=5120, output_mode="provided", alpha_mode="tensor", expected_m=8,
+)
+dflt = DENSE_TUNING.default_config(q, gb10)
+dense_report = {
+    "sk1": dense_keys(_configured_lowering(q, dflt, gb10)),
+    "sk2": dense_keys(_configured_lowering(q, replace(dflt, split_k_slices=2), gb10)),
+    "sk4": dense_keys(_configured_lowering(q, replace(dflt, split_k_slices=4), gb10)),
+    "evict": dense_keys(_configured_lowering(q, replace(dflt, evict_first=True), gb10)),
+}
+
+gq = GdnPrefillQuery(
+    key_heads=16, value_heads=48, head_dim=128, model_dtype="bfloat16",
+    state_dtype="float32", qk_l2norm=True, checkpoint_export=True,
+    max_tokens=2048, max_seqs=1, max_state_slots=7, null_state_index=0,
+)
+def gdn_keys(cfg):
+    job = CompileJob.create(
+        "b12x.sequence._shared.delta_prefill.preparation:compile_prefill",
+        "gdn_prefill", gq.to_dict(), GDN_TUNING.encode_config(cfg), 0,
+    )
+    return sorted([p.dialect, p.name, p.key] for p in describe_compilation(job).programs)
+
+gdn_report = {
+    "gb10": gdn_keys(GDN_TUNING.default_config(gq, gb10)),
+    "sm120": gdn_keys(GDN_TUNING.default_config(gq, sm120)),
+}
+print(json.dumps({"dense": dense_report, "gdn": gdn_report}))
+"""
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    report = json.loads(proc.stdout.strip().splitlines()[-1])
+    dense_keys = {json.dumps(v) for v in report["dense"].values()}
+    assert len(dense_keys) == 4
+    assert report["gdn"]["gb10"] != report["gdn"]["sm120"]

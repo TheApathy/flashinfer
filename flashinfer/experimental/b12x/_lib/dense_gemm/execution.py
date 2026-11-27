@@ -732,27 +732,38 @@ def dense_gemm(
         block_fp8_autotune = (
             is_mxfp8 and block_fp8 and sf_vec_size == 128 and sf_dtype == "float32"
         )
-        if not (mxfp8_autotune or block_fp8_autotune):
+        nvfp4_autotune = (
+            ab_dtype == "float4_e2m1fn"
+            and sf_vec_size == 16
+            and sf_dtype == "float8_e4m3fn"
+        )
+        if not (mxfp8_autotune or block_fp8_autotune or nvfp4_autotune):
             raise ValueError(
-                "_split_k_slices_override is restricted to MXFP8 or block-FP8 "
-                "autotuning"
+                "_split_k_slices_override is restricted to MXFP8, block-FP8, "
+                "or NVFP4 autotuning"
             )
         if _split_k_slices_override not in (1, 2, 4):
             raise ValueError(
-                "FP8 _split_k_slices_override must be 1, 2, or 4, got "
+                "_split_k_slices_override must be 1, 2, or 4, got "
                 f"{_split_k_slices_override}"
             )
         if _split_k_slices_override > 1:
-            row_limit = 16 if mxfp8_autotune else 8
-            if m > row_limit or m > mma_tiler_mn[0] or l != 1 or swap_ab:
+            row_limit = 16 if (mxfp8_autotune or nvfp4_autotune) else 8
+            if (
+                m > row_limit
+                or m > mma_tiler_mn[0]
+                or l != 1
+                or swap_ab
+                or load_path != "tma"
+            ):
                 raise ValueError(
-                    f"split-K FP8 autotuning requires M<={row_limit} within one M tile, "
-                    f"L=1, and an unswapped plan; got M={m}, L={l}, "
-                    f"tile={mma_tiler_mn}, swap_ab={swap_ab}"
+                    f"split-K autotuning requires M<={row_limit} within one M tile, "
+                    f"L=1, and an unswapped TMA plan; got M={m}, L={l}, "
+                    f"tile={mma_tiler_mn}, swap_ab={swap_ab}, load_path={load_path!r}"
                 )
             if k % (tile_k * _split_k_slices_override):
                 raise ValueError(
-                    "split-K FP8 autotuning requires the staged K-tile count "
+                    "split-K autotuning requires the staged K-tile count "
                     f"to divide evenly across slices; got K={k}, BK={tile_k}, "
                     f"slices={_split_k_slices_override}"
                 )
@@ -765,6 +776,12 @@ def dense_gemm(
                     "four-way split-K requires atomic-BF16 or an explicit "
                     "caller-owned FP32 reduction"
                 )
+            if (
+                c_dtype != "bfloat16"
+                and allow_bf16_atomic_reduction
+                and _B12X_DENSE_SPLITK_TURBO
+            ):
+                raise ValueError("atomic BF16 split-K requires BF16 output")
         policy = _DenseGemmPolicy(
             single_work_tile_per_cta=policy.single_work_tile_per_cta,
             direct_one_m_tile_scheduler=policy.direct_one_m_tile_scheduler,

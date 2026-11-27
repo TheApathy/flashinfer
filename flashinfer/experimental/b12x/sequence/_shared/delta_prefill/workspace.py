@@ -32,7 +32,11 @@ class WorkspaceRecord:
 
 WORKSPACE_RECORD_BYTES = WorkspaceRecord.BYTES
 # Prepared-tile bytes one window may occupy; two windows stay L2 resident.
+# 36 MiB targets 96 MiB L2 GPUs (3/8 of L2 per window); 10 MiB targets low-SM
+# GPUs with 24-32 MiB L2 caches.
 WINDOW_BYTES_BUDGET = 36 << 20
+LOW_SM_WINDOW_BYTES_BUDGET = 10 << 20
+LOW_SM_MAX_SMS = 64
 SM12X_SHARED_MEMORY_LIMIT = 99 * 1024
 
 
@@ -94,9 +98,28 @@ def tiles_capacity(max_tokens: int, max_seqs: int) -> int:
     return -(-int(max_tokens) // CHUNK_TOKENS) + int(max_seqs)
 
 
-def default_window_tiles(heads: int, max_tokens: int, max_seqs: int) -> int:
+def window_bytes_budget(
+    *,
+    sm_count: int | None = None,
+    l2_cache_bytes: int | None = None,
+) -> int:
+    """Per-window prepared-tile byte budget sized so two windows stay L2 resident."""
+    if l2_cache_bytes is not None:
+        return max(1, min(WINDOW_BYTES_BUDGET, (int(l2_cache_bytes) * 3) // 8))
+    if sm_count is not None and int(sm_count) <= LOW_SM_MAX_SMS:
+        return LOW_SM_WINDOW_BYTES_BUDGET
+    return WINDOW_BYTES_BUDGET
+
+
+def default_window_tiles(
+    heads: int,
+    max_tokens: int,
+    max_seqs: int,
+    *,
+    sm_count: int | None = None,
+    l2_cache_bytes: int | None = None,
+) -> int:
     """Tiles per pipeline window so a window's prepared tiles fit the L2 budget."""
+    budget = window_bytes_budget(sm_count=sm_count, l2_cache_bytes=l2_cache_bytes)
     per_row = int(heads) * WORKSPACE_RECORD_BYTES
-    return max(
-        1, min(tiles_capacity(max_tokens, max_seqs), WINDOW_BYTES_BUDGET // per_row)
-    )
+    return max(1, min(tiles_capacity(max_tokens, max_seqs), budget // per_row))

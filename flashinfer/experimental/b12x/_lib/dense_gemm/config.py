@@ -347,6 +347,7 @@ def _dense_gemm_policy_for(
     block_fp8_slices = _select_block_fp8_decode_slices(m, n, k, sm_count)
     planned_block_fp8_split = (
         generalize_block_fp8_split_k
+        and c_dtype == cutlass.BFloat16
         and mma_tiler_mn == (32, 64)
         and block_fp8_slices > 1
     )
@@ -468,8 +469,9 @@ def _select_block_fp8_decode_slices(
         return 2 if 2 <= m <= 6 and k >= 4096 and k % (2 * 128) == 0 else 1
 
     n_tiles_64 = (n + 63) // 64
-    minimum_tiles = (2 * sm_count + 2) // 3
-    if m > 6 or n_tiles_64 < minimum_tiles or k < 4096:
+    # Require enough 64-column tiles that four K slices fill at least one SM wave.
+    minimum_tiles = (sm_count + 3) // 4
+    if m > 8 or n_tiles_64 < minimum_tiles or k < 4096:
         return 1
     if k % (4 * 128) == 0:
         return 4

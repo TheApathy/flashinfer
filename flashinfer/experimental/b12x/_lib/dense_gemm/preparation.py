@@ -377,24 +377,51 @@ def _lower_dense_gemm(
         or sf_vec_size != 32
     ):
         raise ValueError("FP32 split-K reduction is qualified for MXFP8 only")
-    if _programmatic_serialization or _evict_first:
-        if (
-            not is_mxfp8
-            or plain_fp8
-            or block_fp8
-            or sf_dtype != "float8_e8m0fnu"
-            or sf_vec_size != 32
-            or l != 1
-            or m > 8
-            or out is None
-            or alpha is not None
-            or load_path != "tma"
-            or swap_ab
-            or rhs_values_tiled is not None
-            or _quantized_c is not None
-        ):
+    small_mxfp8_tma = (
+        is_mxfp8
+        and not plain_fp8
+        and not block_fp8
+        and sf_dtype == "float8_e8m0fnu"
+        and sf_vec_size == 32
+        and l == 1
+        and m <= 8
+        and out is not None
+        and alpha is None
+        and load_path == "tma"
+        and not swap_ab
+        and rhs_values_tiled is None
+        and _quantized_c is None
+    )
+    if _programmatic_serialization and not small_mxfp8_tma:
+        raise ValueError("dependent RHS TMA policy requires provided small-row MXFP8")
+    if _evict_first:
+        small_nvfp4_tma = (
+            ab_dtype == "float4_e2m1fn"
+            and sf_dtype == "float8_e4m3fn"
+            and sf_vec_size == 16
+            and l == 1
+            and m <= 16
+            and load_path == "tma"
+            and not swap_ab
+            and rhs_values_tiled is None
+            and _quantized_c is None
+        )
+        small_block_fp8_tma = (
+            is_mxfp8
+            and block_fp8
+            and sf_dtype == "float32"
+            and sf_vec_size == 128
+            and l == 1
+            and m <= 16
+            and load_path == "tma"
+            and not swap_ab
+            and rhs_values_tiled is None
+            and _quantized_c is None
+        )
+        if not (small_mxfp8_tma or small_nvfp4_tma or small_block_fp8_tma):
             raise ValueError(
-                "dependent RHS TMA policy requires provided small-row MXFP8"
+                "evict-first RHS TMA policy requires unswapped small-row "
+                "MXFP8, block-FP8, or NVFP4"
             )
     if (x_bf16 is None) != (w_gscale is None):
         raise ValueError("x_bf16 and w_gscale must be provided together")
@@ -581,27 +608,38 @@ def _lower_dense_gemm(
         block_fp8_autotune = (
             is_mxfp8 and block_fp8 and sf_vec_size == 128 and sf_dtype == "float32"
         )
-        if not (mxfp8_autotune or block_fp8_autotune):
+        nvfp4_autotune = (
+            ab_dtype == "float4_e2m1fn"
+            and sf_vec_size == 16
+            and sf_dtype == "float8_e4m3fn"
+        )
+        if not (mxfp8_autotune or block_fp8_autotune or nvfp4_autotune):
             raise ValueError(
-                "_split_k_slices_override is restricted to MXFP8 or block-FP8 "
-                "autotuning"
+                "_split_k_slices_override is restricted to MXFP8, block-FP8, "
+                "or NVFP4 autotuning"
             )
         if _split_k_slices_override not in (1, 2, 4):
             raise ValueError(
-                "FP8 _split_k_slices_override must be 1, 2, or 4, got "
+                "_split_k_slices_override must be 1, 2, or 4, got "
                 f"{_split_k_slices_override}"
             )
         if _split_k_slices_override > 1:
-            row_limit = 16 if mxfp8_autotune else 8
-            if m > row_limit or m > mma_tiler_mn[0] or l != 1 or swap_ab:
+            row_limit = 16 if (mxfp8_autotune or nvfp4_autotune) else 8
+            if (
+                m > row_limit
+                or m > mma_tiler_mn[0]
+                or l != 1
+                or swap_ab
+                or load_path != "tma"
+            ):
                 raise ValueError(
-                    f"split-K FP8 autotuning requires M<={row_limit} within one M tile, "
-                    f"L=1, and an unswapped plan; got M={m}, L={l}, "
-                    f"tile={mma_tiler_mn}, swap_ab={swap_ab}"
+                    f"split-K autotuning requires M<={row_limit} within one M tile, "
+                    f"L=1, and an unswapped TMA plan; got M={m}, L={l}, "
+                    f"tile={mma_tiler_mn}, swap_ab={swap_ab}, load_path={load_path!r}"
                 )
             if k % (tile_k * _split_k_slices_override):
                 raise ValueError(
-                    "split-K FP8 autotuning requires the staged K-tile count "
+                    "split-K autotuning requires the staged K-tile count "
                     f"to divide evenly across slices; got K={k}, BK={tile_k}, "
                     f"slices={_split_k_slices_override}"
                 )
@@ -613,6 +651,12 @@ def _lower_dense_gemm(
                 raise ValueError(
                     "four-way split-K requires the atomic-BF16 reduction path"
                 )
+            if (
+                c_dtype != "bfloat16"
+                and allow_bf16_atomic_reduction
+                and _B12X_DENSE_SPLITK_TURBO
+            ):
+                raise ValueError("atomic BF16 split-K requires BF16 output")
         policy = _DenseGemmPolicy(
             single_work_tile_per_cta=policy.single_work_tile_per_cta,
             direct_one_m_tile_scheduler=policy.direct_one_m_tile_scheduler,

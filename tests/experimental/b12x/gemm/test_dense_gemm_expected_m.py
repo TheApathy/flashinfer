@@ -533,7 +533,7 @@ def test_non_mxfp8_split_k_policy_is_unchanged() -> None:
     "k,expected_slices",
     ((4096, 4), (4352, 2), (5120, 4), (5376, 1), (8704, 4), (17408, 4)),
 )
-@pytest.mark.parametrize("m", (1, 6))
+@pytest.mark.parametrize("m", (1, 6, 8))
 def test_low_sm_block_fp8_decode_uses_divisibility_based_slices(
     m: int,
     k: int,
@@ -557,9 +557,9 @@ def test_low_sm_block_fp8_decode_uses_divisibility_based_slices(
 @pytest.mark.parametrize(
     "m,n,k,sm_count",
     (
-        (8, 2048, 5120, 48),
-        (6, 1984, 5120, 48),
-        (6, 2048, 5376, 48),
+        (9, 2048, 5120, 48),
+        (8, 704, 5120, 48),
+        (8, 2048, 5376, 48),
     ),
 )
 def test_low_sm_block_fp8_decode_preserves_unqualified_boundaries(

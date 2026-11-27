@@ -20,6 +20,7 @@ from .._shared.delta_prefill.workspace import (
     BACKEND,
     CHUNK_TOKENS,
     K_SPLIT_CHOICES,
+    LOW_SM_MAX_SMS,
     STAGE_CHOICES,
     V_SPLIT_CHOICES,
     WINDOW_BYTES_BUDGET,
@@ -28,6 +29,7 @@ from .._shared.delta_prefill.workspace import (
     default_window_tiles,
     tiles_capacity,
     validate_shared_memory,
+    window_bytes_budget,
 )
 
 SEGMENT_CHOICES = (128, 256, 512, 1024)
@@ -112,14 +114,14 @@ class GdnPrefillConfig(PrefillConfig):
 
 
 def _default_config(query: GdnPrefillQuery, device) -> GdnPrefillConfig:
-    del device
+    sm_count = None if device is None else device.sm_count
     return GdnPrefillConfig(
         backend=BACKEND,
         v_split=64,
         k_split=1,
         stages=3,
         window_tiles=default_window_tiles(
-            query.heads, query.max_tokens, query.max_seqs
+            query.heads, query.max_tokens, query.max_seqs, sm_count=sm_count
         ),
     )
 
@@ -221,22 +223,29 @@ def _tuning_parameters(query: GdnPrefillQuery, device):
             },
             autotune_effort=query.autotune_effort,
         )
-    del device
+    sm_count = None if device is None else device.sm_count
     capacity = tiles_capacity(query.max_tokens, query.max_seqs)
+    default_window = default_window_tiles(
+        query.heads, query.max_tokens, query.max_seqs, sm_count=sm_count
+    )
     # A window is the tile band the pipeline keeps prepared in L2; one, two and
     # four windows bracket the residency/overlap trade within a factor of two.
     # The widest window whose prepared tiles fit the L2 budget is the other end
     # of that trade and lies below the whole ladder once capacity exceeds it.
-    windows = tuple(
-        sorted(
-            {
-                capacity,
-                -(-capacity // 2),
-                -(-capacity // 4),
-                default_window_tiles(query.heads, query.max_tokens, query.max_seqs),
-            }
-        )
-    )
+    window_choices = {
+        capacity,
+        -(-capacity // 2),
+        -(-capacity // 4),
+        default_window,
+    }
+    if (
+        sm_count is not None
+        and int(sm_count) <= LOW_SM_MAX_SMS
+        and default_window < capacity
+    ):
+        # Bracket the 24-32 MiB L2 sweet spot on low-SM Blackwell parts.
+        window_choices.add(min(capacity, max(1, (default_window * 3) // 2)))
+    windows = tuple(sorted(window_choices))
     # Segments at or above max_tokens all plan one segment per sequence: the
     # same segment count, window and work, over a wider shared-memory band.
     covering = tuple(value for value in SEGMENT_CHOICES if value >= query.max_tokens)
@@ -339,7 +348,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"algorithm": "sequential"}),
         ),
     ),
-    candidate_contract_version=5,
+    candidate_contract_version=6,
     parameters=_tuning_parameters,
     materialize=_materialize_tuning,
 )
@@ -358,5 +367,6 @@ __all__ = [
     "WorkspaceRecord",
     "default_window_tiles",
     "tiles_capacity",
+    "window_bytes_budget",
     "TUNING",
 ]
