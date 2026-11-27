@@ -301,6 +301,7 @@ class TPW4A16Workspace:
     planned_scale_format: str = "e4m3_k16"
     planned_collect_activation_amax: bool = False
     planned_prefill_fused_sum_fp32: bool = False
+    planned_deterministic_output: bool = False
     planned_fused_moe_launches: dict[object, object] = field(default_factory=dict)
     planned_topk_sum_launches: dict[object, object] = field(default_factory=dict)
     # Mapped direct-route launches, keyed by exact live token count. These
@@ -3480,7 +3481,9 @@ def _plan_core_workspace(
     source_format = _normalize_fp4_source_format(source_format)
     quant_mode = _normalize_quant_mode_for_source(quant_mode, source_format)
     activation = normalize_moe_activation(activation)
-    deterministic_output = bool(deterministic_output and implementation == "dynamic")
+    deterministic_output = bool(
+        deterministic_output and implementation in ("dynamic", "w4a16")
+    )
     swiglu_limit, swiglu_alpha, swiglu_beta = _normalize_swiglu_params(
         activation,
         swiglu_limit,
@@ -3845,7 +3848,7 @@ def _plan_core_workspace(
             full_rotation=full_rotation,
             weight_layout=weight_layout,
             collect_activation_amax=collect_activation_amax,
-            enabled=w4a16_prefill_fused_sum,
+            enabled=bool(w4a16_prefill_fused_sum and not deterministic_output),
         )
         intermediate_cache13_elements = (
             max(
@@ -3927,7 +3930,7 @@ def _plan_core_workspace(
             num_topk=num_topk,
             device=device,
             dtype=dtype,
-            deterministic_output=False,
+            deterministic_output=bool(deterministic_output),
             full_rotation=full_rotation,
             trellis_bits=int(trellis_bits),
             trellis_tile_config=trellis_tile_config,
@@ -4453,6 +4456,7 @@ def _materialize_workspace_from_core_arena(
             intermediate_hadamard=plan.intermediate_hadamard,
             route_block_size_m=plan.route_block_size_m,
             planned_prefill_fused_sum_fp32=plan.prefill_fused_sum_fp32,
+            planned_deterministic_output=plan.deterministic_output,
             volatile_launch_state=bool(volatile_launch_state),
         )
     if a1_gscale is None or a2_gscale is None:
@@ -8563,7 +8567,7 @@ def plan_tp_moe_arena_layout(
             projection_mixed_trellis=_uses_projection_mixed_trellis(weight_plan),
             apply_router_weight_on_input=apply_router_weight_on_input,
             collect_activation_amax=collect_activation_amax,
-            deterministic_output=plan.deterministic_output,
+            deterministic_output=bool(deterministic_output or plan.deterministic_output),
             raw_routes=raw_routes,
             swiglu_limit=plan.swiglu_limit,
             swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
@@ -9344,6 +9348,7 @@ def _prewarm_w4a16_planned_launches(
     w13_layout: str = "w13",
     collect_activation_amax: bool = False,
     prefill_fused_sum: bool = False,
+    deterministic_output: bool = False,
 ) -> None:
     """Resolve every W4A16 kernel shape owned by a frozen arena.
 
@@ -9405,11 +9410,12 @@ def _prewarm_w4a16_planned_launches(
         mapped_direct_launches: dict[int, object] = {}
         direct_topk_launches: dict[int, object] = {}
         tc_decode_launches: dict[int, object] = {}
-        # TC-decode is a packed-layout small-M decode path; always build its
-        # fused-sum launch variant for the supported decode sizes so the binding
-        # can dispatch to it instead of the general fused launch.
+        deterministic_output = bool(deterministic_output)
+        # TC-decode is a packed-layout small-M decode path; build its fused-sum
+        # launch variant only when atomic BF16 scatter-add is permitted.
         build_tc_decode = bool(
-            not collect_activation_amax
+            not deterministic_output
+            and not collect_activation_amax
             and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0"}
             and element_dtype == "bf16"
             and is_gated_moe_activation(workspace.activation)
@@ -9440,7 +9446,7 @@ def _prewarm_w4a16_planned_launches(
                 full_rotation=full_rotation,
                 weight_layout=weight_layout,
                 collect_activation_amax=collect_activation_amax,
-                enabled=prefill_fused_sum,
+                enabled=bool(prefill_fused_sum and not deterministic_output),
             )
             # Rotation-table row count belongs to the prepared artifact, which
             # is not bound until after the workspace is frozen. Resolve both
@@ -9606,7 +9612,8 @@ def _prewarm_w4a16_planned_launches(
                         total_ms,
                     )
         mapped_tc_decode = bool(
-            not full_rotation
+            not deterministic_output
+            and not full_rotation
             and weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0"}
             and element_dtype == "bf16"
             and is_gated_moe_activation(workspace.activation)
@@ -9885,7 +9892,7 @@ def materialize_tp_moe_arena_workspaces(
             projection_mixed_trellis=_uses_projection_mixed_trellis(weight_plan),
             apply_router_weight_on_input=apply_router_weight_on_input,
             collect_activation_amax=collect_activation_amax,
-            deterministic_output=plan.deterministic_output,
+            deterministic_output=bool(deterministic_output or plan.deterministic_output),
             raw_routes=caps.output_layout == "routes",
             swiglu_limit=plan.swiglu_limit,
             swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
@@ -9940,6 +9947,14 @@ def materialize_tp_moe_arena_workspaces(
                         )
                     )
                     != core_plan.prefill_fused_sum_fp32
+                    or bool(
+                        getattr(
+                            existing,
+                            "planned_deterministic_output",
+                            False,
+                        )
+                    )
+                    != core_plan.deterministic_output
                 ):
                     pass
                 else:
@@ -9999,6 +10014,7 @@ def materialize_tp_moe_arena_workspaces(
             materialized.planned_prefill_fused_sum_fp32 = (
                 core_plan.prefill_fused_sum_fp32
             )
+            materialized.planned_deterministic_output = core_plan.deterministic_output
             t_prewarm0 = time.perf_counter() if _B12X_TIMING else 0.0
             _prewarm_w4a16_planned_launches(
                 materialized,
@@ -10013,6 +10029,7 @@ def materialize_tp_moe_arena_workspaces(
                 w13_layout=w13_layout,
                 collect_activation_amax=collect_activation_amax,
                 prefill_fused_sum=core_plan.prefill_fused_sum_fp32,
+                deterministic_output=core_plan.deterministic_output,
             )
             if _B12X_TIMING:
                 prewarm_ms += (time.perf_counter() - t_prewarm0) * 1000.0

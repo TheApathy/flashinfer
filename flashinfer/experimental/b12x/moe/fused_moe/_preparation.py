@@ -380,6 +380,7 @@ def _lower_caps(
         w4a16_fast_math=query.fast_math,
         w4a16_prefill_fused_sum=bool(
             query.controls.get("w4a16_prefill_fused_sum", False)
+            and not query.deterministic_output
         ),
         trellis_decode_table=str(query.controls.get("trellis_decode_table", "auto")),
         w4a16_small_m_occupancy=(
@@ -696,14 +697,18 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
             split_projections=caps.decode_config.w4a16_packed_schedule == "split",
             zero_fc2_output=False,
             max_m_blocks=packed_blocks,
-            prefill_fused_sum_fp32=core.prefill_fused_sum_fp32,
+            prefill_fused_sum_fp32=bool(
+                core.prefill_fused_sum_fp32 and not caps.deterministic_output
+            ),
         )
         packed_mapped = compile_w4a16_fused_moe(
             **compiler_args,
             split_projections=caps.decode_config.w4a16_packed_schedule == "split",
             zero_fc2_output=True,
             max_m_blocks=packed_blocks,
-            prefill_fused_sum_fp32=core.prefill_fused_sum_fp32,
+            prefill_fused_sum_fp32=bool(
+                core.prefill_fused_sum_fp32 and not caps.deterministic_output
+            ),
         )
         direct = direct_mapped = None
         if weight_layout in BLOCK_CODECS:
