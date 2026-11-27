@@ -78,9 +78,11 @@ def validate_config(query, config, device):
         GEMV_TUNING.validate_config(
             projection_query(query), projection_config(config), device
         )
-    if config.tile_m not in (16, 32, 64) or config.tile_h not in (16, 32, 64):
-        raise ValueError("hyperconnection gate tile sizes must be 16, 32, or 64")
-    if config.tile_k not in (32, 64) or config.num_warps != 4:
+    if config.tile_m not in (16, 32, 64, 128):
+        raise ValueError("hyperconnection gate M tile size must be 16, 32, 64, or 128")
+    if config.tile_h not in (16, 32, 64):
+        raise ValueError("hyperconnection gate H tile size must be 16, 32, or 64")
+    if config.tile_k not in (32, 64) or config.num_warps not in (4, 8):
         raise ValueError("unsupported hyperconnection gate K tile or warp count")
     if config.num_stages not in (2, 3):
         raise ValueError("hyperconnection gate stages must be 2 or 3")
@@ -150,6 +152,7 @@ TUNING = TuningContract(
     component_id="gemm.hyperconnection_gate",
     query_schema_version=1,
     config_schema_version=1,
+    candidate_contract_version=2,
     query_fields=frozenset(f.name for f in fields(Query)),
     config_fields=frozenset(f.name for f in fields(Config)),
     encode_query=asdict,
@@ -168,10 +171,10 @@ TUNING = TuningContract(
                 otherwise=default,
             )
             for name, values, default in (
-                ("tile_m", (16, 32, 64), 32),
+                ("tile_m", (16, 32, 64, 128), 32),
                 ("tile_h", (16, 32, 64), 32),
                 ("tile_k", (32, 64), 64),
-                ("num_warps", (4,), 4),
+                ("num_warps", (4, 8), 4),
                 ("num_stages", (2, 3), 3),
             )
         ),
