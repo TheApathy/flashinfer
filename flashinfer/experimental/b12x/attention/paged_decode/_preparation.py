@@ -180,7 +180,9 @@ def _merge_kernel(query: PagedDecodeQuery, config: PagedDecodeConfig):
 # Batch capacity, SM count and the split budget size scratch and the launch
 # grid only (the kernels read the split extent from the partial buffers), so
 # every batch bucket of a layer family shares one pair of programs.
-_LAUNCH_ONLY_FIELDS = frozenset(("max_batch", "sm_count", "max_splits"))
+_LAUNCH_ONLY_FIELDS = frozenset(
+    ("max_batch", "sm_count", "max_splits", "deterministic_output")
+)
 
 
 def _compile_key(query: PagedDecodeQuery, config: PagedDecodeConfig) -> tuple:
@@ -794,6 +796,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         has_relative_bias=bool(caps.has_relative_bias),
         sink_layout=str(caps.sink_layout),
         tail_pages_per_request=int(caps.tail_pages_per_request),
+        deterministic_output=bool(caps.deterministic_output),
     )
     TUNING.validate_query(query, None)
     compile_query = TUNING.encode_query(replace(query, autotune_effort="default"))

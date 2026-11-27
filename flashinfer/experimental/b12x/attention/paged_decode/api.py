@@ -51,6 +51,7 @@ class Caps:
     has_relative_bias: bool = False
     sink_layout: str = "head"
     tail_pages_per_request: int = 0
+    deterministic_output: bool = False
 
 
 def plan(

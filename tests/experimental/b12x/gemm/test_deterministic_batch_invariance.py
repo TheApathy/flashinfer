@@ -251,6 +251,67 @@ def test_hyperconnection_norm_and_gate_deterministic_invariant_across_m():
         assert all(cfg.implementation == "fused" and cfg.tile_k == 64 for _, cfg in gate_choices)
 
 
+@pytest.mark.parametrize(
+    "causal,window_left,expected_split_kv,expected_max_splits",
+    [
+        (True, -1, True, 4),
+        (True, 1024, False, 1),
+        (False, 512, False, 1),
+    ],
+)
+def test_paged_decode_deterministic_splits_are_batch_invariant(
+    causal, window_left, expected_split_kv, expected_max_splits
+):
+    """Paged decode attention keeps split_kv, max_splits, and head_splits invariant across max_batch."""
+    from b12x.attention.paged_decode._tuning import (
+        PagedDecodeQuery,
+        TUNING as PAGED_DECODE_TUNING,
+    )
+
+    q_fast = PagedDecodeQuery(
+        kv_dtype="float8_e4m3fn",
+        num_q_heads=16,
+        num_kv_heads=4,
+        head_dim_qk=256,
+        head_dim_vo=256,
+        page_size=64,
+        max_batch=1,
+        max_q_per_req=1,
+        window_left=window_left,
+        causal=causal,
+        has_sinks=False,
+        descale_layout="tensor",
+        sm_count=48,
+    )
+    assert "deterministic_output" not in PAGED_DECODE_TUNING.encode_query(q_fast)
+
+    configs = []
+    for batch in (1, 2, 4, 8, 16, 32):
+        q = PagedDecodeQuery(
+            kv_dtype="float8_e4m3fn",
+            num_q_heads=16,
+            num_kv_heads=4,
+            head_dim_qk=256,
+            head_dim_vo=256,
+            page_size=64,
+            max_batch=batch,
+            max_q_per_req=1,
+            window_left=window_left,
+            causal=causal,
+            has_sinks=False,
+            descale_layout="tensor",
+            sm_count=48,
+            deterministic_output=True,
+        )
+        assert PAGED_DECODE_TUNING.encode_query(q)["deterministic_output"] is True
+        cfg = PAGED_DECODE_TUNING.default_config(q, SM121)
+        PAGED_DECODE_TUNING.validate_config(q, cfg, SM121)
+        assert cfg.split_kv is expected_split_kv
+        assert cfg.max_splits == expected_max_splits
+        configs.append(cfg)
+    assert len(set(configs)) == 1
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for kernel execution")
 def test_bf16_tc_gemv_multirow_bit_exact_m1_m8_m64():
     """TensorCoreGemvKernel (split_k=1) is 100% bit-exact across M=1, M=8, and M=64."""

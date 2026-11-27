@@ -51,6 +51,7 @@ class PagedDecodeQuery:
     has_relative_bias: bool = False
     sink_layout: str = "head"
     tail_pages_per_request: int = 0
+    deterministic_output: bool = False
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     @property
@@ -126,6 +127,8 @@ def validate_query(query: PagedDecodeQuery) -> None:
         raise ValueError("a per-row sink layout requires has_sinks")
     if query.descale_layout not in DESCALE_LAYOUTS:
         raise ValueError(f"descale_layout must be one of {DESCALE_LAYOUTS}")
+    if type(query.deterministic_output) is not bool:
+        raise TypeError("paged_decode deterministic_output must be a boolean")
     if not any(_rows_fit(query, hs) for hs in _head_split_choices(query)):
         raise ValueError("no head split fits the query rows into one CTA")
 
@@ -154,6 +157,8 @@ def _stage_bytes(query: PagedDecodeQuery, stage_rows: int, num_stages: int) -> i
 
 
 def _split_budget(query: PagedDecodeQuery, head_splits: int) -> int:
+    if query.deterministic_output:
+        return 4
     return default_max_splits(
         query.max_batch,
         query.num_kv_heads,
@@ -169,9 +174,19 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
     Full-context layers split the KV range across CTAs.  Sliding-window layers
     scan one window per request: no split, with the GQA group sliced across
     CTAs instead.  Non-causal (speculative-drafter) layers pick by batch size.
+    Under ``deterministic_output=True``, split-KV and head-split decisions are
+    independent of ``max_batch`` so every batch bucket shares identical LSE
+    reduction trees.
     """
     hs_choices = [hs for hs in _head_split_choices(query) if _rows_fit(query, hs)]
-    if not query.causal:
+    if query.deterministic_output:
+        if not query.causal:
+            split, hs = False, 1
+        elif query.window_left < 0:
+            split, hs = True, 1
+        else:
+            split, hs = False, 4
+    elif not query.causal:
         if query.max_batch <= 2:
             split, hs = True, 4
         elif query.max_batch <= 12:
@@ -261,7 +276,11 @@ TUNING = TuningContract(
     config_schema_version=22,
     query_fields=frozenset(field.name for field in fields(PagedDecodeQuery)),
     config_fields=frozenset(field.name for field in fields(PagedDecodeConfig)),
-    encode_query=asdict,
+    encode_query=lambda query: {
+        key: value
+        for key, value in asdict(query).items()
+        if key != "deterministic_output" or query.deterministic_output
+    },
     encode_config=asdict,
     decode_config=lambda payload: PagedDecodeConfig(**dict(payload)),
     validate_query=_validate_query,
