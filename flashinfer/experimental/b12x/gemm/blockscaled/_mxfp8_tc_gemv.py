@@ -166,6 +166,46 @@ def _ld_global_nc_u8(addr: Int64, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
+def _ld_global_cs_v4_u32(addr: Int64, *, loc=None, ip=None):
+    """Load 128 bits (4 x uint32) from global memory with streaming evict-first hint."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.cs.v4.u32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def _ld_global_cs_u8(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Load 8 bits zero-extended to uint32 with streaming evict-first hint."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.cs.u8 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _st_global_wb_v4_f32(
     addr: Int64,
     v0: Float32,
@@ -458,28 +498,47 @@ class MXFP8MultiRowTCGemvKernel:
         if cutlass.const_expr(self.n_tiles == 1):
             row_a = cutlass.min(first_n + group, Int32(self.n - 1))
             row_b = cutlass.min(first_n + group + 8, Int32(self.n - 1))
+            w_row_a = w_base + Int64(row_a) * Int64(self.k)
+            w_row_b = w_base + Int64(row_b) * Int64(self.k)
+            # Warps sweep contiguous 64B * warps strips of each weight row so
+            # adjacent warps share 128B L2 lines and 4-byte scale groups.
+            # Two-stage register pipelining overlaps step+1 streaming weight and
+            # scale loads with step dequantization and tensor-core MMA.
+            chunk0 = split_chunk_base + warp
+            k_col0 = chunk0 * Int32(64) + quad * Int32(16)
+            g0 = chunk0 * Int32(2) + (quad >> Int32(1))
+            pa0, pa1, pa2, pa3 = _ld_global_cs_v4_u32(w_row_a + Int64(k_col0))
+            pb0, pb1, pb2, pb3 = _ld_global_cs_v4_u32(w_row_b + Int64(k_col0))
+            sa_u8 = _ld_global_cs_u8(
+                s_base + _f8_128x4_offset(row_a, g0, self.k_blocks4)
+            )
+            sb_u8 = _ld_global_cs_u8(
+                s_base + _f8_128x4_offset(row_b, g0, self.k_blocks4)
+            )
             for step in cutlass.range_constexpr(self.chunks_per_warp):
-                chunk = split_chunk_base + warp * self.chunks_per_warp + step
+                chunk = split_chunk_base + Int32(step * self.warps) + warp
                 k_col = chunk * Int32(64) + quad * Int32(16)
-                g = chunk * Int32(2) + (quad >> Int32(1))
-                w_off = Int64(k_col)
                 x_off = Int64(k_col) * Int64(2)
-                pa0, pa1, pa2, pa3 = ld_global_nc_v4_u32(
-                    w_base + Int64(row_a) * Int64(self.k) + w_off
-                )
-                pb0, pb1, pb2, pb3 = ld_global_nc_v4_u32(
-                    w_base + Int64(row_b) * Int64(self.k) + w_off
-                )
-                sa = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_a, g, self.k_blocks4)
+                if cutlass.const_expr(step + 1 < self.chunks_per_warp):
+                    next_chunk = (
+                        split_chunk_base + Int32((step + 1) * self.warps) + warp
                     )
-                )
-                sb = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_b, g, self.k_blocks4)
+                    next_k_col = next_chunk * Int32(64) + quad * Int32(16)
+                    next_g = next_chunk * Int32(2) + (quad >> Int32(1))
+                    npa0, npa1, npa2, npa3 = _ld_global_cs_v4_u32(
+                        w_row_a + Int64(next_k_col)
                     )
-                )
+                    npb0, npb1, npb2, npb3 = _ld_global_cs_v4_u32(
+                        w_row_b + Int64(next_k_col)
+                    )
+                    nsa_u8 = _ld_global_cs_u8(
+                        s_base + _f8_128x4_offset(row_a, next_g, self.k_blocks4)
+                    )
+                    nsb_u8 = _ld_global_cs_u8(
+                        s_base + _f8_128x4_offset(row_b, next_g, self.k_blocks4)
+                    )
+                sa = _ue8m0_to_bf16x2_sm120(sa_u8)
+                sb = _ue8m0_to_bf16x2_sm120(sb_u8)
                 for half in cutlass.range_constexpr(2):
                     wa0, wa1 = _e4m3x4_scaled_to_bf16x2x2_sm120(
                         pa0 if cutlass.const_expr(half == 0) else pa2, sa
@@ -535,50 +594,48 @@ class MXFP8MultiRowTCGemvKernel:
                             a2,
                             a3,
                         )
+                if cutlass.const_expr(step + 1 < self.chunks_per_warp):
+                    pa0, pa1, pa2, pa3 = npa0, npa1, npa2, npa3
+                    pb0, pb1, pb2, pb3 = npb0, npb1, npb2, npb3
+                    sa_u8, sb_u8 = nsa_u8, nsb_u8
         else:
             row_a0 = cutlass.min(first_n + group, Int32(self.n - 1))
             row_b0 = cutlass.min(first_n + group + 8, Int32(self.n - 1))
             row_a1 = cutlass.min(first_n + 16 + group, Int32(self.n - 1))
             row_b1 = cutlass.min(first_n + 16 + group + 8, Int32(self.n - 1))
+            w_row_a0 = w_base + Int64(row_a0) * Int64(self.k)
+            w_row_b0 = w_base + Int64(row_b0) * Int64(self.k)
+            w_row_a1 = w_base + Int64(row_a1) * Int64(self.k)
+            w_row_b1 = w_base + Int64(row_b1) * Int64(self.k)
             x_buf = cute.make_rmem_tensor((self.max_m_tiles, 4), Uint32)
+            # Single-stage weight loads keep live register count below spill
+            # thresholds when two 16-row N tiles are active per CTA.
             for step in cutlass.range_constexpr(self.chunks_per_warp):
-                chunk = split_chunk_base + warp * self.chunks_per_warp + step
+                chunk = split_chunk_base + Int32(step * self.warps) + warp
                 k_col = chunk * Int32(64) + quad * Int32(16)
                 g = chunk * Int32(2) + (quad >> Int32(1))
                 w_off = Int64(k_col)
                 x_off = Int64(k_col) * Int64(2)
-                pa0, pa1, pa2, pa3 = ld_global_nc_v4_u32(
-                    w_base + Int64(row_a0) * Int64(self.k) + w_off
+                pa0, pa1, pa2, pa3 = _ld_global_cs_v4_u32(w_row_a0 + w_off)
+                pb0, pb1, pb2, pb3 = _ld_global_cs_v4_u32(w_row_b0 + w_off)
+                pc0, pc1, pc2, pc3 = _ld_global_cs_v4_u32(w_row_a1 + w_off)
+                pd0, pd1, pd2, pd3 = _ld_global_cs_v4_u32(w_row_b1 + w_off)
+                sa0_u8 = _ld_global_cs_u8(
+                    s_base + _f8_128x4_offset(row_a0, g, self.k_blocks4)
                 )
-                pb0, pb1, pb2, pb3 = ld_global_nc_v4_u32(
-                    w_base + Int64(row_b0) * Int64(self.k) + w_off
+                sb0_u8 = _ld_global_cs_u8(
+                    s_base + _f8_128x4_offset(row_b0, g, self.k_blocks4)
                 )
-                pc0, pc1, pc2, pc3 = ld_global_nc_v4_u32(
-                    w_base + Int64(row_a1) * Int64(self.k) + w_off
+                sa1_u8 = _ld_global_cs_u8(
+                    s_base + _f8_128x4_offset(row_a1, g, self.k_blocks4)
                 )
-                pd0, pd1, pd2, pd3 = ld_global_nc_v4_u32(
-                    w_base + Int64(row_b1) * Int64(self.k) + w_off
+                sb1_u8 = _ld_global_cs_u8(
+                    s_base + _f8_128x4_offset(row_b1, g, self.k_blocks4)
                 )
-                sa0 = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_a0, g, self.k_blocks4)
-                    )
-                )
-                sb0 = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_b0, g, self.k_blocks4)
-                    )
-                )
-                sa1 = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_a1, g, self.k_blocks4)
-                    )
-                )
-                sb1 = _ue8m0_to_bf16x2_sm120(
-                    _ld_global_nc_u8(
-                        s_base + _f8_128x4_offset(row_b1, g, self.k_blocks4)
-                    )
-                )
+                sa0 = _ue8m0_to_bf16x2_sm120(sa0_u8)
+                sb0 = _ue8m0_to_bf16x2_sm120(sb0_u8)
+                sa1 = _ue8m0_to_bf16x2_sm120(sa1_u8)
+                sb1 = _ue8m0_to_bf16x2_sm120(sb1_u8)
                 for half in cutlass.range_constexpr(2):
                     h_off = x_off + Int64(half * 16)
                     for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -895,7 +952,7 @@ def compile_mxfp8_tc_gemv(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv", 5, key
+                "gemm.blockscaled.mxfp8_tc_gemv", 6, key
             ),
         )
 
@@ -1008,7 +1065,7 @@ def compile_mxfp8_tc_gemv_rope(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.mxfp8_tc_gemv_rope", 1, key
+                "gemm.blockscaled.mxfp8_tc_gemv_rope", 2, key
             ),
         )
 
