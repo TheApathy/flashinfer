@@ -109,7 +109,7 @@ def test_bf16_gemv_kernel_source_invariants_and_compile_spec_versions() -> None:
     assert "ld_global_nc_v4_u32(px)" in tc_src
     assert "self.chunks_per_warp >= 2 and self.max_m_tiles <= 2" in tc_src
     assert "step + 1 < self.chunks_per_warp" in tc_src
-    assert '"gemm.bf16_projection.tc_multirow", 3, key' in inspect.getsource(
+    assert '"gemm.bf16_projection.tc_multirow", 4, key' in inspect.getsource(
         _tensor_core.compile_tc_projection
     )
 
@@ -174,6 +174,7 @@ cases = [
     ("tc_hc_down_m16_sk1", "tc", compile_tc_projection, (0, 16, 1, 324, 10240, "bfloat16")),
     ("tc_hc_down_m16_sk8", "tc_splitk", compile_tc_projection, (0, 16, 8, 324, 10240, "bfloat16")),
     ("tc_hc_down_m32_sk1", "tc", compile_tc_projection, (0, 32, 1, 324, 10240, "bfloat16")),
+    ("tc_hc_final_down_m4096_sk1", "tc", compile_tc_projection, (0, 4096, 1, 320, 10240, "bfloat16")),
     ("tc_router_m8_sk1", "tc", compile_tc_projection, (0, 8, 1, 512, 2560, "float32")),
     ("tc_router_m8_sk4", "tc_splitk", compile_tc_projection, (0, 8, 4, 512, 2560, "float32")),
     ("tc_k32_m8_pipe", "tc", compile_tc_projection, (0, 8, 1, 256, 576, "bfloat16")),

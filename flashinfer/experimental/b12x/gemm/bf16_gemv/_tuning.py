@@ -94,7 +94,6 @@ def _tc_eligible(query):
         and query.source_aligned
         and query.weight_contiguous
         and query.weight_aligned
-        and query.output_contiguous
     )
 
 
@@ -393,7 +392,7 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
         ),
     ),
-    candidate_contract_version=18,
+    candidate_contract_version=19,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )

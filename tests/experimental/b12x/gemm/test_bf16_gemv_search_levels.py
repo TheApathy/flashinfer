@@ -107,7 +107,7 @@ def test_audit_restores_small_projection_backends_and_preserves_pins():
                 "output_aligned",
             )
         ],
-        ("tc", {"max_rows": 9}),
+        ("tc", {"max_rows": 33}),
         ("tc", {"max_rows": 8, "in_features": 65}),
         ("tc", {"max_rows": 8, "source_dtype": "float32"}),
         ("tc", {"max_rows": 8, "weight_dtype": "float32"}),
@@ -120,7 +120,6 @@ def test_audit_restores_small_projection_backends_and_preserves_pins():
                 "source_aligned",
                 "weight_contiguous",
                 "weight_aligned",
-                "output_contiguous",
             )
         ],
     ],
@@ -138,6 +137,7 @@ def test_audit_keeps_backend_support_mandatory(backend, changes, output_dtype):
 @pytest.mark.parametrize("rows", [1, 8])
 def test_tensor_core_fp32_joins_existing_projection_candidates(n, rows):
     import torch
+    from b12x.gemm.bf16_gemv._tuning import _tc_split_k_candidates
 
     q = replace(query(), max_rows=rows, in_features=4096, out_features=n)
     expected = {
@@ -145,20 +145,18 @@ def test_tensor_core_fp32_joins_existing_projection_candidates(n, rows):
         for tile in (1, 2, 4, 8)
         for threads in (128, 256)
     }
-    expected.add(GemvConfig(backend="tc"))
+    for sk in _tc_split_k_candidates(q):
+        expected.add(GemvConfig(backend="tc", split_k=sk))
     if n >= 256:
         expected.add(GemvConfig(backend="mma"))
     for output_dtype in ("bfloat16", "float32"):
         active = replace(q, output_dtype=output_dtype, autotune_effort="default")
-        dtype_expected = set(expected)
+        audit_extra = {GemvConfig(backend="mma"), GemvConfig(backend="prefill")}
         if output_dtype == "bfloat16" or hasattr(torch.ops.aten.mm, "dtype_out"):
-            dtype_expected.add(GemvConfig(backend="torch"))
+            audit_extra.add(GemvConfig(backend="torch"))
         TUNING.validate_config(active, GemvConfig(backend="tc"), None)
-        assert choices(active) == dtype_expected
-        assert choices(replace(active, autotune_effort="audit")) == dtype_expected | {
-            GemvConfig(backend="mma"),
-            GemvConfig(backend="prefill"),
-        }
+        assert choices(active) == expected
+        assert choices(replace(active, autotune_effort="audit")) == expected | audit_extra
         assert TUNING.default_config(active, None).backend == "simt"
 
 

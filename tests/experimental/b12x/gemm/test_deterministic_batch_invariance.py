@@ -193,7 +193,10 @@ def test_mxfp8_a16_explicit_deterministic_locks_packed_warp_mma():
         (2560, 248320, "mma"),
     ],
 )
-def test_bf16_gemv_deterministic_backend_is_m_invariant(in_features, out_features, expected_backend):
+@pytest.mark.parametrize("output_contiguous", [True, False])
+def test_bf16_gemv_deterministic_backend_is_m_invariant(
+    in_features, out_features, expected_backend, output_contiguous
+):
     """BF16 GEMV never picks cuBLAS ('torch') or split_k>1, and selects the exact same backend for M=1..4096."""
     for m in (1, 8, 64, 512, 4096):
         q = GemvQuery(
@@ -206,6 +209,7 @@ def test_bf16_gemv_deterministic_backend_is_m_invariant(in_features, out_feature
             source_aligned=True,
             weight_contiguous=True,
             weight_aligned=True,
+            output_contiguous=output_contiguous,
             deterministic_output=True,
         )
         default_cfg = GEMV_TUNING.default_config(q, SM121)
