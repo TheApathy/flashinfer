@@ -32,6 +32,7 @@ class BlockscaledQuery:
     activation_mode: str = "auto"
     source_activation: str = "identity"
     allow_bf16_atomic_reduction: bool = True
+    deterministic_output: bool = False
     activation_scale_available: bool = False
     global_scale_kind: str | None = None
     source_contiguous: bool = True
@@ -127,6 +128,7 @@ def quantized_query(query, *, expected_m):
         batch=1,
         max_rows=query.num_tokens,
         allow_bf16_atomic_reduction=query.allow_bf16_atomic_reduction,
+        deterministic_output=query.deterministic_output,
         in_features=query.padded_in_features,
         out_features=query.out_features,
         output_mode="functional" if functional else "provided",
@@ -161,6 +163,8 @@ def _validate_query(query, device):
         )
     if type(query.allow_bf16_atomic_reduction) is not bool:
         raise TypeError("packed BF16 atomic reduction permission must be bool")
+    if type(query.deterministic_output) is not bool:
+        raise TypeError("packed deterministic_output permission must be bool")
     if not query.allow_bf16_atomic_reduction and query.recipe != "mxfp8":
         raise ValueError("FP32 split-K reduction is qualified for MXFP8 only")
     if query.source_activation not in ("identity", "swiglu_bf16"):
@@ -261,6 +265,33 @@ def _tc_gemv_default_config(query):
 
 
 def _default_config(query, device):
+    if query.deterministic_output:
+        if query.recipe == "mxfp8":
+            if query.activation_mode == "a16" or query.padded_in_features % 128 != 0:
+                return BlockscaledConfig(
+                    mode="a16",
+                    tile_m=16,
+                    tile_n=64,
+                    tile_k=64,
+                    split_k=1,
+                    mma_warps=4,
+                    a16_backend="packed",
+                )
+            return BlockscaledConfig(mode="quantized")
+        if query.recipe == "nvfp4":
+            if (
+                query.activation_mode == "a16"
+                or not query.activation_scale_available
+                or query.padded_in_features % 128 != 0
+            ):
+                return BlockscaledConfig(
+                    mode="a16",
+                    tile_m=16,
+                    tile_n=128,
+                    tile_k=128 if query.in_features % 128 == 0 else 64,
+                    split_k=1,
+                )
+            return BlockscaledConfig(mode="quantized")
     if query.activation_mode == "quantized" or query.recipe == "mxfp4":
         return BlockscaledConfig(mode="quantized")
     if mxfp8_a16_tc_gemv_eligible(query, device) and (
@@ -623,8 +654,13 @@ def _tuning_parameters(query, device):
                 for _, config in DENSE_TUNING.choices(inner, device)
             )
 
-    expanded = mxfp8_a16_dequant(query, BlockscaledConfig(mode="a16"))
-    tc_gemv = mxfp8_a16_tc_gemv_eligible(query, device)
+    expanded = (
+        not query.deterministic_output
+        and mxfp8_a16_dequant(query, BlockscaledConfig(mode="a16"))
+    )
+    tc_gemv = not query.deterministic_output and mxfp8_a16_tc_gemv_eligible(
+        query, device
+    )
     tc_splits_16 = mxfp8_a16_tc_gemv_splits(query, 16) if tc_gemv else ()
     tc_n32_ok = tc_gemv and query.num_tokens >= 17 and query.out_features >= 512
     tc_splits_32 = mxfp8_a16_tc_gemv_splits(query, 32) if tc_n32_ok else ()
@@ -737,8 +773,37 @@ def _tuning_parameters(query, device):
             or (parameters["mode"] == "a16" and parameters["a16_backend"] == "tc_gemv")
         )
 
+    def deterministic_invariance(parameters):
+        if not query.deterministic_output:
+            return True
+        if query.recipe == "mxfp8":
+            if query.activation_mode == "a16" or query.padded_in_features % 128 != 0:
+                return (
+                    parameters["mode"] == "a16"
+                    and parameters["a16_backend"] == "packed"
+                    and parameters["tile_m"] == 16
+                    and parameters["tile_k"] == 64
+                    and parameters["split_k"] == 1
+                    and parameters["mma_warps"] == 4
+                )
+            return parameters["mode"] == "quantized"
+        if query.recipe == "nvfp4":
+            if (
+                query.activation_mode == "a16"
+                or not query.activation_scale_available
+                or query.padded_in_features % 128 != 0
+            ):
+                target_tk = 128 if query.in_features % 128 == 0 else 64
+                return (
+                    parameters["mode"] == "a16"
+                    and parameters["tile_k"] == target_tk
+                    and parameters["split_k"] == 1
+                )
+            return parameters["mode"] == "quantized"
+        return parameters["mode"] != "a16" or parameters["split_k"] == 1
+
     a16_backends = ("auto",)
-    if expanded:
+    if expanded or (query.deterministic_output and query.recipe == "mxfp8"):
         a16_backends = (*a16_backends, "packed")
     if tc_gemv:
         a16_backends = (*a16_backends, "tc_gemv")
@@ -764,6 +829,7 @@ def _tuning_parameters(query, device):
         },
         predicates=(
             eligible,
+            deterministic_invariance,
             lambda parameters: (
                 parameters["mode"] != "a16"
                 or parameters["tile_n"] != 4
@@ -777,6 +843,12 @@ def _tuning_parameters(query, device):
             expanded_a16,
             dense_tile_n,
             prefer_tc_gemv,
+        )
+        if not query.deterministic_output
+        else (
+            row_padding,
+            narrow_output,
+            dense_tile_n,
         ),
     )
 
@@ -828,7 +900,9 @@ TUNING = TuningContract(
     query_fields=frozenset(BlockscaledQuery.__dataclass_fields__),
     config_fields=frozenset(BlockscaledConfig.__dataclass_fields__),
     encode_query=lambda query: {
-        name: getattr(query, name) for name in query.__dataclass_fields__
+        name: getattr(query, name)
+        for name in query.__dataclass_fields__
+        if name != "deterministic_output" or query.deterministic_output
     },
     encode_config=BlockscaledConfig.to_dict,
     decode_config=BlockscaledConfig.from_config,

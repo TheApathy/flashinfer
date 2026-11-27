@@ -42,6 +42,7 @@ class HyperConnectionQuery:
     autotune_effort: str = "default"
     indexed_rows: int = 0
     index_dtype: str = "int64"
+    deterministic_output: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -81,6 +82,7 @@ def _encode(query: HyperConnectionQuery) -> dict[str, object]:
     return {
         name: ("+inf" if name == "limit" and value == float("inf") else value)
         for name in query.__dataclass_fields__
+        if name != "deterministic_output" or query.deterministic_output
         for value in (getattr(query, name),)
     }
 
@@ -92,7 +94,9 @@ def _default_config(
     reduction_block_h = 1 << (query.hidden_size - 1).bit_length()
     if query.operation == "combine_norm":
         reduction_num_warps = (
-            10
+            8
+            if query.deterministic_output
+            else 10
             if query.hidden_size % 8 == 0 and query.hidden_size // 8 == 320
             else 8
         )
@@ -297,7 +301,11 @@ def _tuning_parameters(query, device):
         else (covering,),
         "pointwise_block": blocks if operation == "gate_mean" else (256,),
         "reduction_num_warps": (
-            (8, 10, 16) if query.hidden_size % 8 == 0 else (8,)
+            (8,)
+            if query.deterministic_output
+            else (8, 10, 16)
+            if query.hidden_size % 8 == 0
+            else (8,)
         )
         if operation == "combine_norm"
         else (1, 2, 4, 8)

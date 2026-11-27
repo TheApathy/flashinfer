@@ -12,6 +12,7 @@ class Query:
     hidden_size: int
     streams: int
     rank: int
+    deterministic_output: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -41,6 +42,7 @@ def projection_query(query):
         weight_aligned=True,
         output_contiguous=True,
         output_aligned=True,
+        deterministic_output=query.deterministic_output,
     )
 
 
@@ -55,7 +57,12 @@ def projection_config(config):
 def validate_query(query, device):
     if not isinstance(query, Query):
         raise TypeError("hyperconnection gate query must be Query")
-    if any(type(v) is not int or v <= 0 for v in asdict(query).values()):
+    if type(query.deterministic_output) is not bool:
+        raise TypeError("hyperconnection gate deterministic_output must be a boolean")
+    if any(
+        type(v) is not int or v <= 0
+        for v in (query.max_rows, query.hidden_size, query.streams, query.rank)
+    ):
         raise ValueError("hyperconnection gate dimensions must be positive integers")
     if query.streams not in (1, 2, 4, 8):
         raise ValueError("hyperconnection gate supports 1, 2, 4, or 8 streams")
@@ -117,6 +124,18 @@ def parameters(query, device):
             }
         )
     )
+    if query.deterministic_output and _fused_supported(device):
+        return ParameterSpace.create(
+            TUNING.knobs,
+            values={
+                "implementation": ("fused",),
+                "tile_k": (64,),
+                "gate_block": (256,),
+            },
+            predicates=(
+                lambda c: c["tile_m"] * c["tile_h"] * query.streams <= 16384,
+            ),
+        )
     return ParameterSpace.create(
         TUNING.knobs,
         values={
@@ -155,7 +174,11 @@ TUNING = TuningContract(
     candidate_contract_version=2,
     query_fields=frozenset(f.name for f in fields(Query)),
     config_fields=frozenset(f.name for f in fields(Config)),
-    encode_query=asdict,
+    encode_query=lambda query: {
+        key: value
+        for key, value in asdict(query).items()
+        if key != "deterministic_output" or query.deterministic_output
+    },
     encode_config=asdict,
     decode_config=lambda p: Config(**dict(p)),
     validate_query=validate_query,

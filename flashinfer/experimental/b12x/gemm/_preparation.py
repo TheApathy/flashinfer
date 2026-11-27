@@ -98,7 +98,17 @@ def _lower_query(query, device, constraints):
 
 
 def _default_lowering(query, device):
-    return _lower_query(query, device, dict(query.overrides))
+    constraints = dict(query.overrides)
+    if query.deterministic_output:
+        constraints.setdefault("swap_ab", False)
+        constraints.setdefault("load_path", "tma")
+        if (
+            query.recipe in ("nvfp4", "mxfp4", "mxfp8", "block_fp8")
+            and query.in_features % 128 == 0
+        ):
+            constraints.setdefault("_tile_k_override", 128)
+        constraints.setdefault("_split_k_slices_override", 1)
+    return _lower_query(query, device, constraints)
 
 
 def _configured_lowering(query, config, device):

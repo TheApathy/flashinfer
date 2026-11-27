@@ -24,6 +24,7 @@ class GemvQuery:
     output_contiguous: bool = True
     output_aligned: bool = True
     bias_dtype: str | None = None
+    deterministic_output: bool = False
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     def __post_init__(self):
@@ -66,6 +67,7 @@ def validate_query(query):
         "weight_aligned",
         "output_contiguous",
         "output_aligned",
+        "deterministic_output",
     ):
         if type(getattr(query, name)) is not bool:
             raise TypeError(f"projection {name} must be a boolean")
@@ -86,7 +88,7 @@ def _tc_eligible(query):
         query.source_dtype == query.weight_dtype == "bfloat16"
         and query.output_dtype in ("bfloat16", "float32")
         and query.bias_dtype is None
-        and query.max_rows <= TC_MAX_ROWS
+        and (query.max_rows <= TC_MAX_ROWS or query.deterministic_output)
         and query.in_features % TC_K_MULTIPLE == 0
         and query.source_contiguous
         and query.source_aligned
@@ -124,7 +126,32 @@ def _prefill_eligible(query):
     )
 
 
+def _deterministic_backend(query) -> str:
+    """Single batch-invariant BF16/FP32 projection backend independent of max_rows."""
+    if query.out_features >= 4096 and _mma_eligible(query) and _mma_preferred(query):
+        return "mma"
+    if query.out_features >= 64 and _tc_eligible(query):
+        return "tc"
+    if query.source_dtype == "bfloat16" and query.weight_dtype == "float32":
+        return "mixed_vector"
+    return "simt"
+
+
+def _deterministic_simt_threads(query) -> int:
+    return 256 if query.in_features >= 256 else 128
+
+
 def default_config(query, device):
+    if query.deterministic_output:
+        backend = _deterministic_backend(query)
+        if backend in ("simt", "mixed_vector"):
+            return GemvConfig(
+                backend=backend,
+                rows_per_tile=8,
+                block_threads=_deterministic_simt_threads(query),
+                split_k=1,
+            )
+        return GemvConfig(backend=backend, rows_per_tile=8, block_threads=128, split_k=1)
     if _torch_eligible(query) and query.max_rows > 8:
         return GemvConfig(backend="torch")
     n_tiles = (query.out_features + 63) // 64
@@ -151,8 +178,10 @@ def default_config(query, device):
 
 
 def _tc_split_k_candidates(query):
-    from ._tensor_core import TC_SPLIT_K_VALUES, tc_chunk_k
+    from ._tensor_core import TC_MAX_ROWS, TC_SPLIT_K_VALUES, tc_chunk_k
 
+    if query.deterministic_output or query.max_rows > TC_MAX_ROWS:
+        return (1,)
     n_blocks = (query.out_features + 15) // 16
     chunks = query.in_features // tc_chunk_k(query.in_features)
     cands = []
@@ -174,10 +203,12 @@ def _validate_query(query, device):
 
 
 def validate_config(query, config, device):
-    from ._tensor_core import TC_SPLIT_K_VALUES, tc_chunk_k
+    from ._tensor_core import TC_MAX_ROWS, TC_SPLIT_K_VALUES, tc_chunk_k
 
     if not isinstance(config, GemvConfig):
         raise TypeError("projection config must be GemvConfig")
+    if query.deterministic_output and config.backend == "torch":
+        raise ValueError("deterministic BF16 projection forbids cuBLAS backend 'torch'")
     if config.backend in ("simt", "mixed_vector"):
         if config.backend == "mixed_vector" and not (
             query.source_dtype == "bfloat16" and query.weight_dtype == "float32"
@@ -212,6 +243,10 @@ def validate_config(query, config, device):
             type(config.split_k) is not int
             or config.split_k not in TC_SPLIT_K_VALUES
             or chunks % config.split_k != 0
+            or (
+                config.split_k > 1
+                and (query.max_rows > TC_MAX_ROWS or query.deterministic_output)
+            )
         ):
             raise ValueError("invalid split_k for tensor-core projection")
         return
@@ -229,6 +264,30 @@ def validate_config(query, config, device):
 
 
 def _parameters(query, device):
+    if query.deterministic_output:
+        backend = _deterministic_backend(query)
+        if backend in ("simt", "mixed_vector"):
+            threads = _deterministic_simt_threads(query)
+            return ParameterSpace.create(
+                TUNING.knobs,
+                values={
+                    "backend": (backend,),
+                    "rows_per_tile": (1, 2, 4, 8),
+                    "block_threads": (threads,),
+                    "split_k": (1,),
+                },
+                autotune_effort=query.autotune_effort,
+            )
+        return ParameterSpace.create(
+            TUNING.knobs,
+            values={
+                "backend": (backend,),
+                "rows_per_tile": (8,),
+                "block_threads": (128,),
+                "split_k": (1,),
+            },
+            autotune_effort=query.autotune_effort,
+        )
     backends = ["simt"]
     if query.source_dtype == "bfloat16" and query.weight_dtype == "float32":
         backends.append("mixed_vector")
@@ -312,7 +371,11 @@ TUNING = TuningContract(
     config_schema_version=24,
     query_fields=frozenset(field.name for field in fields(GemvQuery)),
     config_fields=frozenset(field.name for field in fields(GemvConfig)),
-    encode_query=asdict,
+    encode_query=lambda query: {
+        key: value
+        for key, value in asdict(query).items()
+        if key != "deterministic_output" or query.deterministic_output
+    },
     encode_config=asdict,
     decode_config=lambda payload: GemvConfig(**dict(payload)),
     validate_query=_validate_query,

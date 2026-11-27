@@ -173,21 +173,23 @@ def _flat(pointer: cute.Pointer):
 
 
 class TensorCoreGemvKernel:
-    """``out[m, n] = sum_k x[m, k] * w[n, k]`` for up to 32 live rows."""
+    """``out[m, n] = sum_k x[m, k] * w[n, k]`` with multi-group M tiling (split_k=1) or <=32 rows (split_k>1)."""
 
     def __init__(self, n: int, k: int, max_rows: int = 8, split_k: int = 1):
         if k <= 0 or k % TC_K_MULTIPLE:
             raise ValueError(
                 f"tensor-core GEMV requires K to be a positive multiple of {TC_K_MULTIPLE}"
             )
-        if not 1 <= max_rows <= TC_MAX_ROWS:
-            raise ValueError(f"tensor-core GEMV supports 1..{TC_MAX_ROWS} rows")
+        if max_rows < 1 or (int(split_k) > 1 and max_rows > TC_MAX_ROWS):
+            raise ValueError(
+                f"tensor-core GEMV supports 1..{TC_MAX_ROWS} rows for split_k>1"
+            )
         self.chunk_k = tc_chunk_k(k)
         chunks = int(k) // self.chunk_k
         if split_k <= 0 or chunks % int(split_k):
             raise ValueError(f"split_k={split_k} must divide K/{self.chunk_k}={chunks}")
         self.n, self.k = int(n), int(k)
-        self.max_m_tiles = (int(max_rows) + 7) // 8
+        self.max_m_tiles = min(4, (int(max_rows) + 7) // 8)
         self.split_k = int(split_k)
         self.chunks_per_split = chunks // self.split_k
         self.warps = min(TC_MAX_WARPS, self.chunks_per_split)
@@ -224,6 +226,11 @@ class TensorCoreGemvKernel:
         output_stride: Int64,
         stream: cuda.CUstream,
     ):
+        m_groups = (
+            (rows + Int32(self.max_m_tiles * 8 - 1)) // Int32(self.max_m_tiles * 8)
+            if cutlass.const_expr(self.split_k == 1)
+            else Int32(1)
+        )
         self.kernel(
             _flat(x),
             _flat(weight),
@@ -235,7 +242,7 @@ class TensorCoreGemvKernel:
             weight_stride,
             output_stride,
         ).launch(
-            grid=((self.n + 15) // 16, self.split_k, 1),
+            grid=((self.n + 15) // 16, self.split_k, m_groups),
             block=(self.warps * _LANES, 1, 1),
             stream=stream,
         )
@@ -255,7 +262,12 @@ class TensorCoreGemvKernel:
     ):
         result_dtype = output.element_type
         thread, _, _ = cute.arch.thread_idx()
-        n_tile, k_split, _ = cute.arch.block_idx()
+        n_tile, k_split, m_group = cute.arch.block_idx()
+        row_base = (
+            Int32(m_group) * Int32(self.max_m_tiles * 8)
+            if cutlass.const_expr(self.split_k == 1)
+            else Int32(0)
+        )
         warp = Int32(thread) // _LANES
         lane = Int32(thread) % _LANES
         group = lane // 4
@@ -312,7 +324,7 @@ class TensorCoreGemvKernel:
                     wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
                     wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
                     for mt in cutlass.range_constexpr(self.max_m_tiles):
-                        token = cutlass.min(Int32(mt * 8) + group, rows - 1)
+                        token = cutlass.min(row_base + Int32(mt * 8) + group, rows - 1)
                         px = x_base + Int64(token) * x_stride * 2 + offset
                         x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
                         x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
@@ -350,7 +362,7 @@ class TensorCoreGemvKernel:
                     wa = (wa0, wa1, wa2, wa3, wa4, wa5, wa6, wa7)
                     wb = (wb0, wb1, wb2, wb3, wb4, wb5, wb6, wb7)
                     for mt in cutlass.range_constexpr(self.max_m_tiles):
-                        token = cutlass.min(Int32(mt * 8) + group, rows - 1)
+                        token = cutlass.min(row_base + Int32(mt * 8) + group, rows - 1)
                         px = x_base + Int64(token) * x_stride * 2 + offset
                         x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
                         x4, x5, x6, x7 = ld_global_nc_v4_u32(px + Int64(16))
@@ -393,7 +405,7 @@ class TensorCoreGemvKernel:
                     wa = (wa0, wa1, wa2, wa3)
                     wb = (wb0, wb1, wb2, wb3)
                     for mt in cutlass.range_constexpr(self.max_m_tiles):
-                        token = cutlass.min(Int32(mt * 8) + group, rows - 1)
+                        token = cutlass.min(row_base + Int32(mt * 8) + group, rows - 1)
                         px = x_base + Int64(token) * x_stride * 2 + offset
                         x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
                         xs = (x0, x1, x2, x3)
@@ -426,7 +438,7 @@ class TensorCoreGemvKernel:
                     wa = (wa0, wa1, wa2, wa3)
                     wb = (wb0, wb1, wb2, wb3)
                     for mt in cutlass.range_constexpr(self.max_m_tiles):
-                        token = cutlass.min(Int32(mt * 8) + group, rows - 1)
+                        token = cutlass.min(row_base + Int32(mt * 8) + group, rows - 1)
                         px = x_base + Int64(token) * x_stride * 2 + offset
                         x0, x1, x2, x3 = ld_global_nc_v4_u32(px)
                         xs = (x0, x1, x2, x3)
@@ -475,7 +487,7 @@ class TensorCoreGemvKernel:
                                     ]
                                 )
                         feature = first + group + (8 if e >= 2 else 0)
-                        row = Int32(mt * 8) + quad * 2 + (e % 2)
+                        row = row_base + Int32(mt * 8) + quad * 2 + (e % 2)
                         if feature < self.n and row < rows:
                             output[Int64(row) * output_stride + Int64(feature)] = (
                                 total.to(result_dtype)
@@ -583,7 +595,7 @@ def compile_tc_projection(
     """Compile one TensorCoreGemvKernel for up to 32 rows and optional split-K."""
     y_type = getattr(torch, output_dtype)
     ct_y = Float32 if y_type == torch.float32 else BFloat16
-    max_m_tiles = (int(max_rows) + 7) // 8
+    max_m_tiles = min(4, (int(max_rows) + 7) // 8)
     kernel = TensorCoreGemvKernel(n, k, max_rows=max_m_tiles * 8, split_k=split_k)
     key = (max_m_tiles, int(split_k), int(n), int(k), output_dtype)
     fake_x = make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16)
@@ -605,7 +617,7 @@ def compile_tc_projection(
             Int64(n),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.tc_multirow", 3, key
+                "gemm.bf16_projection.tc_multirow", 4, key
             ),
         )
 

@@ -63,6 +63,7 @@ class DenseGemmQuery:
     # When false, split-K accumulates FP32 partials and rounds to BF16 once.
     # The available non-atomic reducers accept two or four slices.
     allow_bf16_atomic_reduction: bool = True
+    deterministic_output: bool = False
     autotune_effort: str = field(default_factory=capture_autotune_effort)
 
     def __post_init__(self):
@@ -139,6 +140,8 @@ def validate_query(query):
         raise TypeError("RHS prefetch readiness must be a boolean")
     if type(query.allow_bf16_atomic_reduction) is not bool:
         raise TypeError("BF16 atomic reduction policy must be a boolean")
+    if type(query.deterministic_output) is not bool:
+        raise TypeError("deterministic_output policy must be a boolean")
     if not query.allow_bf16_atomic_reduction and query.recipe != "mxfp8":
         raise ValueError("FP32 split-K reduction is qualified for MXFP8 only")
     if query.sfb_k_replicated and query.recipe != "mxfp8":
@@ -377,6 +380,7 @@ def query_from_call(lhs, rhs, out=None, *, entry_point, options):
         sfb_k_replicated=options.get("sfb_k_replicated", False),
         rhs_prefetch_ready=options.get("rhs_prefetch_ready", False),
         allow_bf16_atomic_reduction=options.get("allow_bf16_atomic_reduction", True),
+        deterministic_output=options.get("deterministic_output", False),
         workspace_nbytes=None
         if workspace is None
         else workspace.numel() * workspace.element_size(),
@@ -448,6 +452,28 @@ def knob_values(query):
         and query.max_rows <= 16
         and query.recipe in ("nvfp4", "block_fp8")
     )
+    if query.deterministic_output:
+        det_tile_k = (
+            (128,)
+            if query.recipe in ("nvfp4", "mxfp4", "mxfp8", "tensor_fp8", "block_fp8")
+            and query.in_features % 128 == 0
+            else (128,)
+        )
+        return dict(
+            backend=("cutedsl",),
+            tile_m=(16, 32, 64, 128),
+            tile_n=(16, 32, 64, 128),
+            tile_k=det_tile_k,
+            load_path=("tma",),
+            swap_ab=(False,),
+            split_k_slices=(1,),
+            large_m_unroll=(False, True) if fp8 and query.batch == 1 else (None,),
+            target_occupancy=(1, 2, 3, 4)
+            if fp4 and query.output_mode == "provided"
+            else (None,),
+            programmatic_serialization=(False,),
+            evict_first=(False, True) if small_evict_first else (False,),
+        )
     if query.recipe == "block_fp8":
         split_k_values = (1, 2, 3, 4)
     elif query.recipe == "mxfp8":
@@ -701,7 +727,8 @@ def default_config(query, device):
         swap_ab=p.swap_ab,
         split_k_slices=p.policy.split_k_slices
         if (
-            query.recipe in ("mxfp8", "block_fp8")
+            query.deterministic_output
+            or query.recipe in ("mxfp8", "block_fp8")
             or "_split_k_slices_override" in query.overrides
         )
         else None,
@@ -850,7 +877,9 @@ TUNING = TuningContract(
     query_fields=frozenset(field.name for field in fields(DenseGemmQuery)),
     config_fields=frozenset(field.name for field in fields(DenseGemmConfig)),
     encode_query=lambda query: {
-        field.name: getattr(query, field.name) for field in fields(query)
+        field.name: getattr(query, field.name)
+        for field in fields(query)
+        if field.name != "deterministic_output" or query.deterministic_output
     },
     encode_config=asdict,
     decode_config=lambda payload: DenseGemmConfig(**dict(payload)),

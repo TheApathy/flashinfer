@@ -1034,6 +1034,7 @@ def _query_bf16_from_call(
     weight,
     *,
     allow_bf16_atomic_reduction=True,
+    deterministic_output=False,
     source_activation="identity",
     activation_mode="auto",
     activation_global_scale=None,
@@ -1079,6 +1080,7 @@ def _query_bf16_from_call(
         activation_mode=activation_mode,
         source_activation=source_activation,
         allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
+        deterministic_output=deterministic_output,
         activation_scale_available=activation_global_scale is not None,
         global_scale_kind=weight.global_scale_kind if fp4 else "none",
         source_contiguous=source.is_contiguous(),
@@ -1769,6 +1771,7 @@ def query_from_call(
         and source.dtype == torch.bfloat16
     ):
         allow_bf16_atomic_reduction = options.pop("allow_bf16_atomic_reduction", True)
+        deterministic_output = options.pop("deterministic_output", False)
         if options or alpha is not None or out_dtype not in (None, torch.bfloat16):
             raise ValueError("unsupported packed BF16 declaration options")
         return _query_bf16_from_call(
@@ -1777,6 +1780,7 @@ def query_from_call(
             activation_mode=activation_mode,
             source_activation=source_activation,
             allow_bf16_atomic_reduction=allow_bf16_atomic_reduction,
+            deterministic_output=deterministic_output,
             activation_global_scale=activation_global_scale,
             out=out,
             workspace=workspace,

@@ -306,6 +306,7 @@ def plan_hyperconnection(caps, *, invocation=FrozenMapping(), override=None):
         "paired",
         "indexed_rows",
         "index_dtype",
+        "deterministic_output",
     }
     if set(invocation) - fields or "operation" not in invocation:
         raise ValueError(
