@@ -35,7 +35,7 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import cuda_stream_from_int_or_current, current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
 
-NVFP4_GEGLU_DECODE_MAX_TOKENS = 16
+NVFP4_GEGLU_DECODE_MAX_TOKENS = 4
 _LANES = 32
 _WARPS_PER_CTA = 4
 
@@ -268,19 +268,37 @@ class Nvfp4GegluStage1DecodeKernel:
 
             gate_acc = Float32(0.0)
             up_acc = Float32(0.0)
+            # 2-stage register pipelining: prefetch it+1 streaming weight & scale
+            # loads while computing exact FP32 dots for iteration it.
+            c0_valid = lane < Int32(self.k_chunks32)
+            wg0 = wg1 = wg2 = wg3 = Uint32(0)
+            wu0 = wu1 = wu2 = wu3 = Uint32(0)
+            sg0 = sg1 = su0 = su1 = Float32(0.0)
+            if c0_valid:
+                w_off0 = Int64(lane) * Int64(16)
+                s_off0 = Int64(lane) * Int64(2)
+                wg0, wg1, wg2, wg3 = _ld_global_cs_v4_u32(w_gate_row + w_off0)
+                wu0, wu1, wu2, wu3 = _ld_global_cs_v4_u32(w_up_row + w_off0)
+                sg0, sg1 = _ld_global_nc_e4m3x2_to_f32x2_sm120(s_gate_row + s_off0)
+                su0, su1 = _ld_global_nc_e4m3x2_to_f32x2_sm120(s_up_row + s_off0)
+
             for it in cutlass.range_constexpr(self.k_iters):
                 chunk = Int32(it * _LANES) + lane
+                nwg0 = nwg1 = nwg2 = nwg3 = Uint32(0)
+                nwu0 = nwu1 = nwu2 = nwu3 = Uint32(0)
+                nsg0 = nsg1 = nsu0 = nsu1 = Float32(0.0)
+                if cutlass.const_expr(it + 1 < self.k_iters):
+                    next_chunk = Int32((it + 1) * _LANES) + lane
+                    if next_chunk < Int32(self.k_chunks32):
+                        nw_off = Int64(next_chunk) * Int64(16)
+                        ns_off = Int64(next_chunk) * Int64(2)
+                        nwg0, nwg1, nwg2, nwg3 = _ld_global_cs_v4_u32(w_gate_row + nw_off)
+                        nwu0, nwu1, nwu2, nwu3 = _ld_global_cs_v4_u32(w_up_row + nw_off)
+                        nsg0, nsg1 = _ld_global_nc_e4m3x2_to_f32x2_sm120(s_gate_row + ns_off)
+                        nsu0, nsu1 = _ld_global_nc_e4m3x2_to_f32x2_sm120(s_up_row + ns_off)
+
                 if chunk < Int32(self.k_chunks32):
-                    k_elem = Int64(chunk) * Int64(32)
-                    w_off = Int64(chunk) * Int64(16)
-                    s_off = Int64(chunk) * Int64(2)
-                    x_off = k_elem * Int64(2)
-
-                    wg0, wg1, wg2, wg3 = _ld_global_cs_v4_u32(w_gate_row + w_off)
-                    wu0, wu1, wu2, wu3 = _ld_global_cs_v4_u32(w_up_row + w_off)
-                    sg0, sg1 = _ld_global_nc_e4m3x2_to_f32x2_sm120(s_gate_row + s_off)
-                    su0, su1 = _ld_global_nc_e4m3x2_to_f32x2_sm120(s_up_row + s_off)
-
+                    x_off = Int64(chunk) * Int64(64)
                     xa0, xa1, xa2, xa3 = ld_global_nc_v4_u32(x_row + x_off)
                     xb0, xb1, xb2, xb3 = ld_global_nc_v4_u32(x_row + x_off + Int64(16))
                     xc0, xc1, xc2, xc3 = ld_global_nc_v4_u32(x_row + x_off + Int64(32))
@@ -293,6 +311,11 @@ class Nvfp4GegluStage1DecodeKernel:
 
                     gate_acc = gate_acc + dg0 * sg0 + dg1 * sg1
                     up_acc = up_acc + du0 * su0 + du1 * su1
+
+                if cutlass.const_expr(it + 1 < self.k_iters):
+                    wg0, wg1, wg2, wg3 = nwg0, nwg1, nwg2, nwg3
+                    wu0, wu1, wu2, wu3 = nwu0, nwu1, nwu2, nwu3
+                    sg0, sg1, su0, su1 = nsg0, nsg1, nsu0, nsu1
 
             gate_sum = _warp_sum_f32(gate_acc)
             up_sum = _warp_sum_f32(up_acc)
@@ -388,38 +411,96 @@ class Nvfp4GegluStage2DecodeKernel:
 
                 total = Float32(0.0)
                 # Fixed 0..top_k order ensures bit-exact determinism with zero float atomics.
-                for r in cutlass.range_constexpr(self.top_k):
-                    pair = Int32(token_idx) * Int32(self.top_k) + Int32(r)
-                    expert = Int64(top_k_index[pair])
-                    w_row = w_base + expert * exp_w_stride + row_w_off
-                    s_row = s_base + expert * exp_s_stride + row_s_off
-                    x_row = x_base + Int64(pair) * Int64(self.inter * 2)
+                # When k_iters == 1 (e.g. inter <= 1024 like Gemma 4 704), 2-stage pipeline
+                # across experts r and r+1 to overlap streaming weight loads with FP32 dots.
+                if cutlass.const_expr(self.k_iters == 1):
+                    lane_active = lane < Int32(self.k_chunks32)
+                    w_off_l = Int64(lane) * Int64(16)
+                    s_off_l = Int64(lane) * Int64(2)
+                    x_off_l = Int64(lane) * Int64(64)
 
-                    acc = Float32(0.0)
-                    for it in cutlass.range_constexpr(self.k_iters):
-                        chunk = Int32(it * _LANES) + lane
-                        if chunk < Int32(self.k_chunks32):
-                            w_off = Int64(chunk) * Int64(16)
-                            s_off = Int64(chunk) * Int64(2)
-                            x_off = Int64(chunk) * Int64(64)
+                    pair0 = Int32(token_idx) * Int32(self.top_k)
+                    exp_cur = Int64(top_k_index[pair0])
+                    wd0 = wd1 = wd2 = wd3 = Uint32(0)
+                    sd0 = sd1 = Float32(0.0)
+                    if lane_active:
+                        wd0, wd1, wd2, wd3 = _ld_global_cs_v4_u32(
+                            w_base + exp_cur * exp_w_stride + row_w_off + w_off_l
+                        )
+                        sd0, sd1 = _ld_global_nc_e4m3x2_to_f32x2_sm120(
+                            s_base + exp_cur * exp_s_stride + row_s_off + s_off_l
+                        )
 
-                            wd0, wd1, wd2, wd3 = _ld_global_cs_v4_u32(w_row + w_off)
-                            sd0, sd1 = _ld_global_nc_e4m3x2_to_f32x2_sm120(s_row + s_off)
-                            xa0, xa1, xa2, xa3 = ld_global_nc_v4_u32(x_row + x_off)
-                            xb0, xb1, xb2, xb3 = ld_global_nc_v4_u32(x_row + x_off + Int64(16))
-                            xc0, xc1, xc2, xc3 = ld_global_nc_v4_u32(x_row + x_off + Int64(32))
-                            xd0, xd1, xd2, xd3 = ld_global_nc_v4_u32(x_row + x_off + Int64(48))
+                    for r in cutlass.range_constexpr(self.top_k):
+                        pair = Int32(token_idx) * Int32(self.top_k) + Int32(r)
+                        exp_next = Int64(0)
+                        nwd0 = nwd1 = nwd2 = nwd3 = Uint32(0)
+                        nsd0 = nsd1 = Float32(0.0)
+                        if cutlass.const_expr(r + 1 < self.top_k):
+                            exp_next = Int64(top_k_index[pair + Int32(1)])
+                            if lane_active:
+                                nwd0, nwd1, nwd2, nwd3 = _ld_global_cs_v4_u32(
+                                    w_base + exp_next * exp_w_stride + row_w_off + w_off_l
+                                )
+                                nsd0, nsd1 = _ld_global_nc_e4m3x2_to_f32x2_sm120(
+                                    s_base + exp_next * exp_s_stride + row_s_off + s_off_l
+                                )
 
+                        acc = Float32(0.0)
+                        if lane_active:
+                            x_row = x_base + Int64(pair) * Int64(self.inter * 2) + x_off_l
+                            xa0, xa1, xa2, xa3 = ld_global_nc_v4_u32(x_row)
+                            xb0, xb1, xb2, xb3 = ld_global_nc_v4_u32(x_row + Int64(16))
+                            xc0, xc1, xc2, xc3 = ld_global_nc_v4_u32(x_row + Int64(32))
+                            xd0, xd1, xd2, xd3 = ld_global_nc_v4_u32(x_row + Int64(48))
                             d0 = _e2m1x8_dot_bf16x8_f32_sm120(wd0, xa0, xa1, xa2, xa3) + _e2m1x8_dot_bf16x8_f32_sm120(wd1, xb0, xb1, xb2, xb3)
                             d1 = _e2m1x8_dot_bf16x8_f32_sm120(wd2, xc0, xc1, xc2, xc3) + _e2m1x8_dot_bf16x8_f32_sm120(wd3, xd0, xd1, xd2, xd3)
-                            acc = acc + d0 * sd0 + d1 * sd1
+                            acc = d0 * sd0 + d1 * sd1
 
-                    dot_sum = _warp_sum_f32(acc)
-                    if lane == Int32(0):
-                        g_down = Float32(down_scale_2[expert])
-                        route_w = Float32(top_k_weights[pair])
-                        contrib = (Float32((dot_sum * g_down).to(BFloat16)) * route_w).to(BFloat16)
-                        total = total + Float32(contrib)
+                        dot_sum = _warp_sum_f32(acc)
+                        if lane == Int32(0):
+                            g_down = Float32(down_scale_2[exp_cur])
+                            route_w = Float32(top_k_weights[pair])
+                            contrib = (Float32((dot_sum * g_down).to(BFloat16)) * route_w).to(BFloat16)
+                            total = total + Float32(contrib)
+
+                        if cutlass.const_expr(r + 1 < self.top_k):
+                            exp_cur = exp_next
+                            wd0, wd1, wd2, wd3 = nwd0, nwd1, nwd2, nwd3
+                            sd0, sd1 = nsd0, nsd1
+                else:
+                    for r in cutlass.range_constexpr(self.top_k):
+                        pair = Int32(token_idx) * Int32(self.top_k) + Int32(r)
+                        expert = Int64(top_k_index[pair])
+                        w_row = w_base + expert * exp_w_stride + row_w_off
+                        s_row = s_base + expert * exp_s_stride + row_s_off
+                        x_row = x_base + Int64(pair) * Int64(self.inter * 2)
+
+                        acc = Float32(0.0)
+                        for it in cutlass.range_constexpr(self.k_iters):
+                            chunk = Int32(it * _LANES) + lane
+                            if chunk < Int32(self.k_chunks32):
+                                w_off = Int64(chunk) * Int64(16)
+                                s_off = Int64(chunk) * Int64(2)
+                                x_off = Int64(chunk) * Int64(64)
+
+                                wd0, wd1, wd2, wd3 = _ld_global_cs_v4_u32(w_row + w_off)
+                                sd0, sd1 = _ld_global_nc_e4m3x2_to_f32x2_sm120(s_row + s_off)
+                                xa0, xa1, xa2, xa3 = ld_global_nc_v4_u32(x_row + x_off)
+                                xb0, xb1, xb2, xb3 = ld_global_nc_v4_u32(x_row + x_off + Int64(16))
+                                xc0, xc1, xc2, xc3 = ld_global_nc_v4_u32(x_row + x_off + Int64(32))
+                                xd0, xd1, xd2, xd3 = ld_global_nc_v4_u32(x_row + x_off + Int64(48))
+
+                                d0 = _e2m1x8_dot_bf16x8_f32_sm120(wd0, xa0, xa1, xa2, xa3) + _e2m1x8_dot_bf16x8_f32_sm120(wd1, xb0, xb1, xb2, xb3)
+                                d1 = _e2m1x8_dot_bf16x8_f32_sm120(wd2, xc0, xc1, xc2, xc3) + _e2m1x8_dot_bf16x8_f32_sm120(wd3, xd0, xd1, xd2, xd3)
+                                acc = acc + d0 * sd0 + d1 * sd1
+
+                        dot_sum = _warp_sum_f32(acc)
+                        if lane == Int32(0):
+                            g_down = Float32(down_scale_2[expert])
+                            route_w = Float32(top_k_weights[pair])
+                            contrib = (Float32((dot_sum * g_down).to(BFloat16)) * route_w).to(BFloat16)
+                            total = total + Float32(contrib)
 
                 if lane == Int32(0):
                     output[Int64(token_idx) * Int64(self.hidden) + Int64(row)] = total.to(BFloat16)
@@ -461,13 +542,13 @@ def compile_nvfp4_geglu_decode(
             s1,
             *fake_s1,
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.nvfp4_geglu_decode.stage1", 1, key),
+            compile_spec=KernelCompileSpec.from_key("moe.nvfp4_geglu_decode.stage1", 2, key),
         )
         raw_s2 = b12x_compile(
             s2,
             *fake_s2,
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.nvfp4_geglu_decode.stage2", 1, key),
+            compile_spec=KernelCompileSpec.from_key("moe.nvfp4_geglu_decode.stage2", 2, key),
         )
 
     def run(
