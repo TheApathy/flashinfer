@@ -459,14 +459,6 @@ class W4A16GemmKernel:
                 "grouped route-block scheduling requires route-packed "
                 "whole-tile execution"
             )
-        if (
-            self.schedule_whole_tiles
-            and not self.direct_topk_routes
-            and not self.weight_layout_trellis256
-        ):
-            raise ValueError(
-                "schedule_whole_tiles requires direct_topk_routes or trellis_t256"
-            )
         if self.fused_topk_sum and self.fused_sum_topk < 1:
             raise ValueError("fused_sum_topk must be >= 1")
         if self.fused_sum_fp32 and not self.fused_topk_sum:

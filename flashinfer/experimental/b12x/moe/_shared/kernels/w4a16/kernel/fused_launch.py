@@ -91,6 +91,7 @@ def compile_w4a16_fused_moe(
     tc_decode_fused_sum: bool = False,
     prefill_fused_sum_fp32: bool = False,
     collect_activation_amax: bool = False,
+    schedule_whole_tiles: bool = False,
     force_tile_config: tuple[int, int, int, int] | None = None,
     pipeline_stages: int | None = None,
     fc1_pipeline_stages: int | None = None,
@@ -250,6 +251,7 @@ def compile_w4a16_fused_moe(
         weight_bits=weight_bits,
         allow_logical_tail=allow_native_logical_tail,
         small_m_occupancy=small_m_occupancy,
+        force_large_batch_tiles=bool(schedule_whole_tiles),
     )
     fc2_tile_k, fc2_tile_n, fc2_cta_threads, _ = _select_tile_config(
         problem_m=routed_rows,
@@ -264,6 +266,7 @@ def compile_w4a16_fused_moe(
         weight_bits=weight_bits,
         allow_logical_tail=allow_native_logical_tail,
         small_m_occupancy=small_m_occupancy,
+        force_large_batch_tiles=bool(schedule_whole_tiles),
     )
     if fc1_cta_threads != fc2_cta_threads:
         common_cta_threads = min(fc1_cta_threads, fc2_cta_threads)
@@ -281,6 +284,7 @@ def compile_w4a16_fused_moe(
             weight_bits=weight_bits,
             allow_logical_tail=allow_native_logical_tail,
             small_m_occupancy=small_m_occupancy,
+            force_large_batch_tiles=bool(schedule_whole_tiles),
         )
         fc2_tile_k, fc2_tile_n, fc2_cta_threads, _ = _select_tile_config(
             problem_m=routed_rows,
@@ -296,6 +300,7 @@ def compile_w4a16_fused_moe(
             weight_bits=weight_bits,
             allow_logical_tail=allow_native_logical_tail,
             small_m_occupancy=small_m_occupancy,
+            force_large_batch_tiles=bool(schedule_whole_tiles),
         )
         if fc1_cta_threads != fc2_cta_threads:
             raise ValueError(
@@ -363,7 +368,8 @@ def compile_w4a16_fused_moe(
     # hidden_size%256==0, and matching cta_threads so the fused single
     # thread-geometry contract is preserved.
     if (
-        weight_layout == "packed"
+        not bool(schedule_whole_tiles)
+        and weight_layout == "packed"
         and int(moe_block_size) == 8
         and int(size_m) <= _TC_DECODE_MAX_M
         and int(hidden_size) % 256 == 0
@@ -519,6 +525,7 @@ def compile_w4a16_fused_moe(
         tc_decode_fused_sum=tc_decode_fused_sum,
         prefill_fused_sum_fp32=prefill_fused_sum_fp32,
         collect_activation_amax=collect_activation_amax,
+        schedule_whole_tiles=bool(schedule_whole_tiles),
         intermediate_rotation=intermediate_rotation,
         full_rotation=full_rotation,
         intermediate_hadamard=intermediate_hadamard,

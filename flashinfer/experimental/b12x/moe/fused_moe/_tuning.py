@@ -295,9 +295,28 @@ class MoeDecodeConfig:
 _W4A16_MOE_TILES = ((128, 64), (64, 128), (128, 128), (64, 256))
 
 
+def _deterministic_w4a16_tile_config(
+    query: MoeDecodeQuery,
+) -> tuple[int, int, int, int] | None:
+    """Select one M-invariant W4A16 (fc1_k, fc1_n, fc2_k, fc2_n) tile config."""
+    fc1_cols = moe_activation_w1_rows(query.activation, query.intermediate_size)
+    hidden = int(query.hidden_size)
+    inter = int(query.intermediate_size)
+    for tile_k, tile_n in ((64, 256), (64, 128), (128, 64)):
+        if (
+            fc1_cols % tile_n == 0
+            and hidden % tile_n == 0
+            and hidden % tile_k == 0
+            and inter % tile_k == 0
+        ):
+            return (tile_k, tile_n, tile_k, tile_n)
+    return None
+
+
 def _split_packed_projections_supported(query):
     return (
-        query.w4a16_weight_layout == "packed"
+        not query.deterministic_output
+        and query.w4a16_weight_layout == "packed"
         and query.w4a16_scale_format == "e8m0_k32"
         and query.io_dtype == "bfloat16"
         and query.activation in {"silu", "situ", "swigluoai_uninterleave"}
@@ -326,7 +345,8 @@ def _w4a16_small_m_occupancy_supported(query: MoeDecodeQuery) -> bool:
 def _w4a16_a4_prefill_warps_supported(query: MoeDecodeQuery) -> bool:
     """Explicit A4 prefill on packed NVFP4 E4M3-K16 weights supports 8 or 16 warps."""
     if (
-        query.a4_prefill is not True
+        query.deterministic_output
+        or query.a4_prefill is not True
         or not query.controls.get("w4a16_a4_prefill_enabled", True)
         or not (query.quant_mode == "w4a16" or "w4a16" in query.quant_modes)
         or query.source_format != "modelopt_nvfp4"
@@ -1213,11 +1233,15 @@ def _tuning_parameters(query, device):
     ):
         from itertools import product
 
-        tiles = tuple(
-            a + b
-            for a, b in product(_W4A16_MOE_TILES, repeat=2)
-            if a[0] * a[1] == b[0] * b[1]
-        )
+        if query.deterministic_output:
+            canonical_tile = _deterministic_w4a16_tile_config(query)
+            tiles = (canonical_tile,) if canonical_tile is not None else ()
+        else:
+            tiles = tuple(
+                a + b
+                for a, b in product(_W4A16_MOE_TILES, repeat=2)
+                if a[0] * a[1] == b[0] * b[1]
+            )
         blocks = (
             (query.w4a16_block_size_m,)
             if query.w4a16_block_size_m is not None
@@ -1228,6 +1252,8 @@ def _tuning_parameters(query, device):
             "w4a16_block_size_m": (None, *blocks),
             "w4a16_pipeline_stages": (None, 2, 3, 4, 5),
         }
+        if query.deterministic_output:
+            w4a16_values["w4a16_route_mode"] = ("packed",)
     if (
         query.source_format == "fp4_e8m0_k32"
         and query.io_dtype == "bfloat16"

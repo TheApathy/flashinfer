@@ -184,10 +184,16 @@ class W4A16FusedMoeKernel:
         self.moe_block_size = int(moe_block_size)
         # Stripe split-K spreads each mn-tile's K range across many CTAs for
         # decode-heavy small-M phases. It is incompatible with whole-tile
-        # scheduling and grouped FC2 route subtiles.
+        # scheduling and grouped FC2 route subtiles. Explicit
+        # schedule_whole_tiles=True (used for deterministic batch-invariant
+        # execution) takes precedence and disables split-K.
         self.small_m_splitk = (
-            weight_layout in BLOCK_CODECS and moe_block_size == 8
-        ) or _w4a16_small_m_splitk_enabled()
+            not bool(schedule_whole_tiles)
+            and (
+                (weight_layout in BLOCK_CODECS and moe_block_size == 8)
+                or _w4a16_small_m_splitk_enabled()
+            )
+        )
         if self.small_m_splitk:
             schedule_whole_tiles = False
             fc2_schedule_route_block_factor = 1

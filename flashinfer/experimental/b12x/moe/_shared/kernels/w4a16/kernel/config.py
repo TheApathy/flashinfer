@@ -842,12 +842,20 @@ def _select_tile_config(
     weight_bits: int = 4,
     allow_logical_tail: bool = False,
     small_m_occupancy: int | None = None,
+    force_large_batch_tiles: bool = False,
 ) -> tuple[int, int, int, int]:
     cta_m_blocks = _covering_count(moe_block_size, 16)
     uses_m_block_8 = moe_block_size == 8
     configs = (
-        _LARGE_BATCH_TILE_CONFIGS if cta_m_blocks > 1 else _SMALL_BATCH_TILE_CONFIGS
+        _LARGE_BATCH_TILE_CONFIGS
+        if (force_large_batch_tiles or cta_m_blocks > 1)
+        else _SMALL_BATCH_TILE_CONFIGS
     )
+    if force_large_batch_tiles:
+        # Whole-tile deterministic launches must pick the exact same (tile_k,
+        # tile_n) regardless of M and moe_block_size so K-reduction order stays
+        # identical across batch sizes.
+        problem_m = 64
     best_occupancy = 0
     best_tile_config: tuple[int, int, int, int] | None = None
     candidates = tuple((config, False) for config in configs)
@@ -900,6 +908,11 @@ def _select_tile_config(
             small_m_occupancy=small_m_occupancy,
             problem_k=problem_k,
         )
+        if force_large_batch_tiles:
+            # Whole-tile deterministic launches pick the first fitting canonical
+            # tile so (tile_k, tile_n, cta_threads) stays identical across every
+            # M and moe_block_size regardless of occupancy tie-breaking.
+            return (tile_k, tile_n, cta_threads, blocks_per_sm_limit)
         occupancy = blocks_per_sm_limit * (
             cta_threads if weight_layout in BLOCK_CODECS else 1
         )

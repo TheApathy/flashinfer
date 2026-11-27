@@ -9477,6 +9477,7 @@ def _prewarm_w4a16_planned_launches(
                     w13_layout=w13_layout,
                     prefill_fused_sum_fp32=build_prefill_fused_sum,
                     collect_activation_amax=collect_activation_amax,
+                    schedule_whole_tiles=deterministic_output,
                     trellis_bits=workspace.trellis_bits,
                     trellis_codebook=workspace.trellis_codebook or LUT_E4M3,
                     fc1_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
@@ -9655,6 +9656,7 @@ def _prewarm_w4a16_planned_launches(
                         scale_format=scale_format,
                         w13_layout=w13_layout,
                         collect_activation_amax=False,
+                        schedule_whole_tiles=deterministic_output,
                         trellis_bits=workspace.trellis_bits,
                         fc1_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
                         fc2_trellis_pair_kind=_fc_trellis_pair_kind(workspace),
@@ -9759,6 +9761,7 @@ def _prewarm_w4a16_planned_launches(
                     weight_layout=weight_layout,
                     scale_format=scale_format,
                     w13_layout=w13_layout,
+                    schedule_whole_tiles=deterministic_output,
                     direct_topk_routes=True,
                 )
                 for ids_dtype in (torch.int32, torch.int64):

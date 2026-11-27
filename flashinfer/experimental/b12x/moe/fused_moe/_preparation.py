@@ -391,6 +391,7 @@ def _lower_caps(
         w4a16_a4_prefill_enabled=bool(
             query.controls.get("w4a16_a4_prefill_enabled", False)
             and query.a4_prefill is not False
+            and not query.deterministic_output
         ),
         w4a16_a4_prefill_terms=int(query.controls.get("w4a16_a4_prefill_terms", 1)),
         w4a16_a4_prefill_warps=(
@@ -690,6 +691,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
             fc1_pipeline_stages=caps.decode_config.w4a16_fc1_pipeline_stages,
             skip_empty_m_blocks=caps.w4a16_skip_empty_m_blocks,
             small_m_occupancy=caps.w4a16_small_m_occupancy,
+            schedule_whole_tiles=bool(caps.deterministic_output),
             reserve_sms=caps.reserve_sms,
         )
         packed = compile_w4a16_fused_moe(
