@@ -1099,7 +1099,12 @@ def _fixed_lowering(query, device):
         alpha_mode=query.alpha_mode,
         expected_m=expected_m,
     )
-    if use_block:
+    use_evict_first = use_block or (
+        query.recipe == "block_fp8"
+        and device.identity.sm_count <= 64
+        and (expected_m or query.max_rows) <= 16
+    )
+    if use_evict_first:
         # One-pass decode weights exceed low-SM L2 capacity; stream RHS tiles
         # with L2::evict_first so activations and atomic partials stay resident.
         return _lower_query(inner, device.identity, {"_evict_first": True}), use_block
