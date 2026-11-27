@@ -71,6 +71,64 @@ def test_int8_tc_gemv_kernel_geometry_and_workspace_helpers():
         Int8Block32MultiRowTCGemvKernel(256, 256, 256, max_m_tiles=8, split_k=1, warps=4, n_per_cta=32)
 
 
+def test_zero_cvt_bf16_magic_bias_identity_all_256_int8_values():
+    q_i8 = torch.arange(-128, 128, dtype=torch.int8)
+    u8 = q_i8.view(torch.uint8).to(torch.int32)
+    val_bf16 = (0x4300 | (u8 & 0x7F)).to(torch.uint16).view(torch.bfloat16)
+    bias_bf16 = (0x4300 | (u8 & 0x80)).to(torch.uint16).view(torch.bfloat16)
+    got = val_bf16 - bias_bf16
+    ref = q_i8.to(torch.bfloat16)
+    assert torch.equal(got.view(torch.uint16), ref.view(torch.uint16))
+
+
+def test_int8_tc_gemv_offline_sm121_zero_cvt_zero_spills():
+    import os
+    import shutil
+    import subprocess
+    import tempfile
+
+    import cuda.bindings.driver as cuda
+    import cutlass.cute as cute
+    from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint16, Uint32
+
+    from b12x._lib.utils.pointers import make_ptr
+
+    cuobjdump = shutil.which("cuobjdump") or "/usr/local/cuda/bin/cuobjdump"
+    if not os.path.isfile(cuobjdump):
+        pytest.skip("cuobjdump not installed")
+
+    kern = Int8Block32MultiRowTCGemvKernel(248320, 2560, 2560, max_m_tiles=1, split_k=1, warps=8, n_per_cta=16)
+    fake = (
+        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(BFloat16, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Float32, 16, cute.AddressSpace.gmem, assumed_align=16),
+        make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=4),
+    )
+    compiled = cute.compile(
+        kern,
+        *fake,
+        Int32(1),
+        Int64(2560),
+        cuda.CUstream(0),
+        options="--gpu-arch sm_121a --keep-cubin",
+    )
+    with tempfile.NamedTemporaryFile(suffix=".cubin", delete=False) as f:
+        f.write(bytes(compiled.artifacts.CUBIN))
+        path = f.name
+    try:
+        res = subprocess.check_output([cuobjdump, "-res-usage", path], text=True)
+        sass = subprocess.check_output([cuobjdump, "-sass", path], text=True)
+    finally:
+        os.unlink(path)
+    assert "LOCAL:0" in res
+    assert "STACK:0" in res
+    assert "I2F" not in sass
+    assert "LDG.E.EF" in sass
+    assert "LDG.E.U16.CONSTANT" in sass
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA SM120/SM121 GPU")
 @pytest.mark.parametrize(
     ("m", "n", "k", "split_k", "n_per_cta"),

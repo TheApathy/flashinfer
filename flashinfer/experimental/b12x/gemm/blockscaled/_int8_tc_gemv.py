@@ -184,19 +184,24 @@ def _ld_global_cs_v4_u32(addr: Int64, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def _ld_global_cs_bf16_broadcast_x2(addr: Int64, *, loc=None, ip=None) -> Uint32:
-    """Load one BF16 block scale with streaming evict-first hint and pack to bf16x2."""
+def _ld_global_nc_bf16_broadcast_x2(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    """Load one BF16 block scale via L1/L2 read-only cache and pack to bf16x2.
+
+    Scales are tiny (~160 B/row for K=2560) and reused across adjacent quads
+    and striped warps, so read-only caching avoids the L1 bypass and sector
+    amplification of streaming loads while weights remain on ld.global.cs.
+    """
     return Uint32(
         llvm.inline_asm(
             T.i32(),
             [Int64(addr).ir_value(loc=loc, ip=ip)],
             """{
                 .reg .b16 s;
-                ld.global.cs.u16 s, [$1];
+                ld.global.nc.u16 s, [$1];
                 mov.b32 $0, {s, s};
             }""",
             "=r,l",
-            has_side_effects=True,
+            has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -209,7 +214,14 @@ def _ld_global_cs_bf16_broadcast_x2(addr: Int64, *, loc=None, ip=None) -> Uint32
 def _s8x4_scaled_to_bf16x2x2_sm120(
     packed4: Uint32, scale_bf16x2: Uint32, *, loc=None, ip=None
 ):
-    """Unpack 4 signed INT8 weights exactly to BF16 and multiply by a BF16x2 scale."""
+    """Unpack 4 signed INT8 weights to BF16 without CVT ops and scale by bf16x2.
+
+    For any signed 8-bit integer b in [-128, 127]:
+      (0x4300 | (b & 0x7F)) in BF16 == 128.0 + (b & 0x7F)
+      (0x4300 | (b & 0x80)) in BF16 == 128.0 if b >= 0 else 256.0
+    Their BF16 difference equals float(b) bit-for-bit across all 256 values,
+    avoiding slow XU/CVT int-to-float pipelines.
+    """
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32()]),
         [
@@ -217,21 +229,17 @@ def _s8x4_scaled_to_bf16x2x2_sm120(
             Uint32(scale_bf16x2).ir_value(loc=loc, ip=ip),
         ],
         """{
-            .reg .s32 x0, x1, x2, x3;
-            .reg .f32 f0, f1, f2, f3;
-            .reg .b32 v0, v1;
-            bfe.s32 x0, $2, 0, 8;
-            bfe.s32 x1, $2, 8, 8;
-            bfe.s32 x2, $2, 16, 8;
-            bfe.s32 x3, $2, 24, 8;
-            cvt.rn.f32.s32 f0, x0;
-            cvt.rn.f32.s32 f1, x1;
-            cvt.rn.f32.s32 f2, x2;
-            cvt.rn.f32.s32 f3, x3;
-            cvt.rn.bf16x2.f32 v0, f1, f0;
-            cvt.rn.bf16x2.f32 v1, f3, f2;
-            mul.bf16x2 $0, v0, $3;
-            mul.bf16x2 $1, v1, $3;
+            .reg .b32 p01, p23, v01, c01, v23, c23, q01, q23;
+            prmt.b32 p01, $2, 0x43004300, 0x5150;
+            prmt.b32 p23, $2, 0x43004300, 0x5352;
+            and.b32 v01, p01, 0xFF7FFF7F;
+            and.b32 c01, p01, 0xFF80FF80;
+            and.b32 v23, p23, 0xFF7FFF7F;
+            and.b32 c23, p23, 0xFF80FF80;
+            sub.bf16x2 q01, v01, c01;
+            sub.bf16x2 q23, v23, c23;
+            mul.bf16x2 $0, q01, $3;
+            mul.bf16x2 $1, q23, $3;
         }""",
         "=r,=r,r,r",
         has_side_effects=False,
@@ -464,8 +472,8 @@ class Int8Block32MultiRowTCGemvKernel:
             g0 = chunk0 * Int32(2) + (quad >> Int32(1))
             pa0, pa1, pa2, pa3 = _ld_global_cs_v4_u32(w_row_a + Int64(k_col0))
             pb0, pb1, pb2, pb3 = _ld_global_cs_v4_u32(w_row_b + Int64(k_col0))
-            sa = _ld_global_cs_bf16_broadcast_x2(s_row_a + Int64(g0) * Int64(2))
-            sb = _ld_global_cs_bf16_broadcast_x2(s_row_b + Int64(g0) * Int64(2))
+            sa = _ld_global_nc_bf16_broadcast_x2(s_row_a + Int64(g0) * Int64(2))
+            sb = _ld_global_nc_bf16_broadcast_x2(s_row_b + Int64(g0) * Int64(2))
             for step in cutlass.range_constexpr(self.chunks_per_warp):
                 chunk = split_chunk_base + Int32(step * self.warps) + warp
                 k_col = chunk * Int32(64) + quad * Int32(16)
@@ -482,10 +490,10 @@ class Int8Block32MultiRowTCGemvKernel:
                     npb0, npb1, npb2, npb3 = _ld_global_cs_v4_u32(
                         w_row_b + Int64(next_k_col)
                     )
-                    nsa = _ld_global_cs_bf16_broadcast_x2(
+                    nsa = _ld_global_nc_bf16_broadcast_x2(
                         s_row_a + Int64(next_g) * Int64(2)
                     )
-                    nsb = _ld_global_cs_bf16_broadcast_x2(
+                    nsb = _ld_global_nc_bf16_broadcast_x2(
                         s_row_b + Int64(next_g) * Int64(2)
                     )
                 for half in cutlass.range_constexpr(2):
@@ -572,10 +580,10 @@ class Int8Block32MultiRowTCGemvKernel:
                 pb0, pb1, pb2, pb3 = _ld_global_cs_v4_u32(w_row_b0 + w_off)
                 pc0, pc1, pc2, pc3 = _ld_global_cs_v4_u32(w_row_a1 + w_off)
                 pd0, pd1, pd2, pd3 = _ld_global_cs_v4_u32(w_row_b1 + w_off)
-                sa0 = _ld_global_cs_bf16_broadcast_x2(s_row_a0 + s_off)
-                sb0 = _ld_global_cs_bf16_broadcast_x2(s_row_b0 + s_off)
-                sa1 = _ld_global_cs_bf16_broadcast_x2(s_row_a1 + s_off)
-                sb1 = _ld_global_cs_bf16_broadcast_x2(s_row_b1 + s_off)
+                sa0 = _ld_global_nc_bf16_broadcast_x2(s_row_a0 + s_off)
+                sb0 = _ld_global_nc_bf16_broadcast_x2(s_row_b0 + s_off)
+                sa1 = _ld_global_nc_bf16_broadcast_x2(s_row_a1 + s_off)
+                sb1 = _ld_global_nc_bf16_broadcast_x2(s_row_b1 + s_off)
                 for half in cutlass.range_constexpr(2):
                     h_off = x_off + Int64(half * 16)
                     for mt in cutlass.range_constexpr(self.max_m_tiles):
@@ -848,7 +856,7 @@ def compile_int8_tc_gemv(
             Int64(in_features),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.blockscaled.int8_tc_gemv", 1, key
+                "gemm.blockscaled.int8_tc_gemv", 2, key
             ),
         )
 
