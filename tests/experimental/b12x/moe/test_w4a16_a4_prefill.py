@@ -1006,3 +1006,75 @@ def test_a4_csf_scale_readers_preserve_dense_graph_output(
                     )
     finally:
         graph.reset()
+
+
+def test_a4_prefill_fused_sum_cpu_contract():
+    from types import SimpleNamespace
+
+    from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+        A4PackedF32ToBF16,
+        A4PackedPrefillGemm,
+        A4PackedZeroF32,
+        W4A16A4PrefillLaunches,
+    )
+
+    with pytest.raises(ValueError, match="fused_sum is only valid for phase='fc2'"):
+        A4PackedPrefillGemm(
+            phase="fc1",
+            hidden_size=2560,
+            intermediate_size=640,
+            top_k=10,
+            fused_sum=True,
+        )
+
+    fc2_std = A4PackedPrefillGemm(
+        phase="fc2",
+        hidden_size=2560,
+        intermediate_size=640,
+        top_k=10,
+        warps=16,
+        fused_sum=False,
+    )
+    fc2_fused = A4PackedPrefillGemm(
+        phase="fc2",
+        hidden_size=2560,
+        intermediate_size=640,
+        top_k=10,
+        warps=16,
+        fused_sum=True,
+    )
+    assert fc2_std.__cache_key__ != fc2_fused.__cache_key__
+    assert fc2_fused.shared_bytes == fc2_std.shared_bytes
+
+    zero = A4PackedZeroF32(hidden_size=2560)
+    cast = A4PackedF32ToBF16(hidden_size=2560)
+    assert zero.vecs_per_row == 640 and cast.vecs_per_row == 320
+
+    route_pack = SimpleNamespace(
+        max_packed_routes=65536,
+        max_route_blocks=512,
+        carriers=lambda: ("rp",),
+    )
+    launches = W4A16A4PrefillLaunches(
+        tokens=4096,
+        hidden_size=2560,
+        intermediate_size=640,
+        num_experts=512,
+        topk=10,
+        grid=48,
+        terms=1,
+        quant="q",
+        fc1="f1",
+        fc2="f2",
+        topk_sum={},
+        route_pack=route_pack,
+        fused_sum=True,
+        zero_accum="z",
+        cast_out="c",
+    )
+    assert launches.carriers() == ("q", "f1", "f2", "z", "c", "rp")
+    # Fused sum only needs tokens * H * 4 bytes (42 MiB) instead of routes * H * 2 (210 MiB).
+    assert launches.fits_buffers(4096, 4096 * 2560 * 4, launches.scratch_bytes(4096))
+    assert not launches.fits_buffers(
+        4096, 4096 * 2560 * 4 - 4, launches.scratch_bytes(4096)
+    )

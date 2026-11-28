@@ -14074,6 +14074,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 intermediate_cache2=intermediate_cache2,
                 output=scatter_output,
                 launches=a4_launches,
+                prefill_sum_accum=prefill_sum_accum,
             )
         result = run_w4a16_moe(
             a,

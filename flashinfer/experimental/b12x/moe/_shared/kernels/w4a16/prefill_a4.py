@@ -59,17 +59,24 @@ from b12x._lib.intrinsics.memory import (
     create_l2_evict_first_policy,
     get_ptr_as_int64,
     ld_global_nc_v4_u32,
+    ld_global_v4_u32,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
     st_global_cs_v4_u32,
     st_global_u32,
     st_global_v4_u32,
+    st_shared_v2_f32,
     st_shared_v4_u32,
+    u32_as_f32,
 )
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.conversion import fp8_e4m3_to_f32
-from b12x._lib.intrinsics.atomics import ld_shared_u32, st_shared_u32
+from b12x._lib.intrinsics.atomics import (
+    ld_shared_u32,
+    red_add_global_v4_f32,
+    st_shared_u32,
+)
 from b12x._lib.intrinsics.mma import nvfp4_mma_m16n8k64_f32_e2m1
 from b12x._lib.intrinsics.quantization import (
     quantize_block_fp4,
@@ -96,8 +103,10 @@ ROUTE_BYTES = BLOCK_M * 4
 # E2M1 magnitudes in half units, bytes [0, 1, 2, 3] and [4, 6, 8, 12].
 _E2M1_HALF_LO = 0x03020100
 _E2M1_HALF_HI = 0x0C080604
-# The epilogue stages a [128, 256] BF16 tile with padded rows.
+# The epilogue stages a [128, 256] BF16 tile (528 B/row) or two [64, 256] FP32
+# half-tiles (1040 B/row, 66,560 B <= 67,584 B) with padded rows.
 EPI_ROW_BYTES = 256 * 2 + 16
+EPI_F32_ROW_BYTES = 256 * 4 + 16
 
 
 @dsl_user_op
@@ -330,6 +339,104 @@ class A4PackedQuantize:
                 )
 
 
+class A4PackedZeroF32:
+    """Streaming-zero an FP32 ``[rows, hidden_size]`` accumulation buffer."""
+
+    THREADS = 256
+
+    def __init__(self, *, hidden_size: int):
+        if hidden_size % 256:
+            raise ValueError("A4 packed FP32 zero needs hidden_size % 256 == 0")
+        self.hidden_size = int(hidden_size)
+        self.vecs_per_row = self.hidden_size // 4
+
+    @property
+    def __cache_key__(self) -> tuple[object, ...]:
+        return (self.hidden_size,)
+
+    @cute.jit
+    def __call__(
+        self,
+        accum_f32: cute.Tensor,
+        rows: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        vecs = rows * Int32(self.vecs_per_row)
+        self.kernel(accum_f32, vecs).launch(
+            grid=((vecs + Int32(self.THREADS - 1)) // Int32(self.THREADS), 1, 1),
+            block=[self.THREADS, 1, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        accum_f32: cute.Tensor,
+        vecs: cutlass.Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        idx = Int32(bidx) * Int32(self.THREADS) + Int32(tidx)
+        if idx < vecs:
+            z = Uint32(0)
+            st_global_cs_v4_u32(
+                get_ptr_as_int64(accum_f32, Int64(idx) * Int64(4)), z, z, z, z
+            )
+
+
+class A4PackedF32ToBF16:
+    """Cast an FP32 ``[rows, hidden_size]`` accumulation buffer to BF16 output."""
+
+    THREADS = 256
+
+    def __init__(self, *, hidden_size: int):
+        if hidden_size % 256:
+            raise ValueError("A4 packed FP32->BF16 cast needs hidden_size % 256 == 0")
+        self.hidden_size = int(hidden_size)
+        self.vecs_per_row = self.hidden_size // 8
+
+    @property
+    def __cache_key__(self) -> tuple[object, ...]:
+        return (self.hidden_size,)
+
+    @cute.jit
+    def __call__(
+        self,
+        accum_f32: cute.Tensor,
+        out_bf16: cute.Tensor,
+        rows: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        vecs = rows * Int32(self.vecs_per_row)
+        self.kernel(accum_f32, out_bf16, vecs).launch(
+            grid=((vecs + Int32(self.THREADS - 1)) // Int32(self.THREADS), 1, 1),
+            block=[self.THREADS, 1, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        accum_f32: cute.Tensor,
+        out_bf16: cute.Tensor,
+        vecs: cutlass.Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        idx = Int32(bidx) * Int32(self.THREADS) + Int32(tidx)
+        if idx < vecs:
+            src_base = get_ptr_as_int64(accum_f32, Int64(idx) * Int64(8))
+            a0, a1, a2, a3 = ld_global_v4_u32(src_base)
+            b0, b1, b2, b3 = ld_global_v4_u32(src_base + Int64(16))
+            p0 = pack_f32x2_to_bfloat2(u32_as_f32(a0), u32_as_f32(a1))
+            p1 = pack_f32x2_to_bfloat2(u32_as_f32(a2), u32_as_f32(a3))
+            p2 = pack_f32x2_to_bfloat2(u32_as_f32(b0), u32_as_f32(b1))
+            p3 = pack_f32x2_to_bfloat2(u32_as_f32(b2), u32_as_f32(b3))
+            st_global_v4_u32(
+                get_ptr_as_int64(out_bf16, Int64(idx) * Int64(8)), p0, p1, p2, p3
+            )
+
+
 class A4PackedPrefillGemm:
     """One FC phase of the A4 prefill MoE over W4A16 packed weights.
 
@@ -361,6 +468,7 @@ class A4PackedPrefillGemm:
         warps: int = NUM_WARPS,
         swiglu_limit: float | None = None,
         swiglu_clamp_after_silu: bool = False,
+        fused_sum: bool = False,
     ):
         if phase not in ("fc1", "fc2"):
             raise ValueError(f"unknown A4 prefill phase {phase!r}")
@@ -370,8 +478,11 @@ class A4PackedPrefillGemm:
             raise ValueError("terms must be 1 or 2")
         if warps not in (8, 16):
             raise ValueError("warps must be 8 or 16")
+        if fused_sum and phase != "fc2":
+            raise ValueError("fused_sum is only valid for phase='fc2'")
         self.phase = phase
         self.fc1 = phase == "fc1"
+        self.fused_sum = bool(fused_sum)
         self.hidden_size = int(hidden_size)
         self.intermediate_size = int(intermediate_size)
         self.fc1_half_slab = self.fc1 and self.intermediate_size % 128 != 0
@@ -424,6 +535,7 @@ class A4PackedPrefillGemm:
             BLOCK_M,
             TILE_K,
             self.warps,
+            self.fused_sum,
         )
 
     @cute.jit
@@ -446,6 +558,8 @@ class A4PackedPrefillGemm:
         out_q2: cute.Tensor,
         out_sf2: cute.Tensor,
         out_bf16: cute.Tensor,
+        out_f32: cute.Tensor,
+        topk_weights: cute.Tensor,
         live_routes: cutlass.Int32,
         gs_stride: cutlass.Int32,
         grid_ctas: cutlass.Int32,
@@ -469,6 +583,8 @@ class A4PackedPrefillGemm:
             out_q2,
             out_sf2,
             out_bf16,
+            out_f32,
+            topk_weights,
             live_routes,
             gs_stride,
         ).launch(
@@ -854,6 +970,97 @@ class A4PackedPrefillGemm:
         cute.arch.sync_threads()
 
     @cute.jit
+    def _stage_epilogue_f32_half(
+        self,
+        acc,
+        smem_base: Int32,
+        lane: Int32,
+        m_warp: Int32,
+        slot: Int32,
+        alpha: Float32,
+        half_idx: cutlass.Constexpr[int],
+    ):
+        """Stage one 64-row half of ``acc * alpha`` as FP32 into SMEM."""
+        q = lane >> Int32(2)
+        col0 = (slot << Int32(6)) + ((lane & Int32(3)) << Int32(1))
+        pass_m_warps = self.m_warps // 2
+        if (m_warp >= Int32(half_idx * pass_m_warps)) and (
+            m_warp < Int32((half_idx + 1) * pass_m_warps)
+        ):
+            local_m_warp = m_warp - Int32(half_idx * pass_m_warps)
+            for mb in cutlass.range_constexpr(self.mb_per_warp):
+                for half_row in cutlass.range_constexpr(2):
+                    local_row = (
+                        local_m_warp * Int32(self.rows_per_warp)
+                        + Int32(16 * mb + 8 * half_row)
+                        + q
+                    )
+                    for jj in cutlass.range_constexpr(4):
+                        for t in cutlass.range_constexpr(2):
+                            idx = ((mb * 4 + jj) * 2 + t) * 4 + 2 * half_row
+                            col = col0 + Int32(16 * jj + 8 * t)
+                            st_shared_v2_f32(
+                                smem_base
+                                + local_row * Int32(EPI_F32_ROW_BYTES)
+                                + (col << Int32(2)),
+                                acc[idx] * alpha,
+                                acc[idx + 1] * alpha,
+                            )
+        cute.arch.sync_threads()
+
+    @cute.jit
+    def _store_fc2_fused_sum(
+        self,
+        acc,
+        out_f32,
+        topk_weights,
+        smem_base: Int32,
+        tid: Int32,
+        lane: Int32,
+        m_warp: Int32,
+        slot: Int32,
+        n_tile: Int32,
+        live_routes: Int32,
+        alpha: Float32,
+    ):
+        """Reduce weighted FP32 FC2 rows directly into ``out_f32[token, H]``."""
+        route_base = smem_base + Int32(self.shared_bytes - ROUTE_BYTES)
+        for half_idx in cutlass.range_constexpr(2):
+            self._stage_epilogue_f32_half(
+                acc, smem_base, lane, m_warp, slot, alpha, half_idx
+            )
+            # 64 rows x 64 v4.f32 vectors = 4096 coalesced 16-byte atomic adds.
+            for i in cutlass.range_constexpr(64 * 64 // self.threads):
+                idx = tid + Int32(i * self.threads)
+                local_row = idx >> Int32(6)
+                vec = idx & Int32(63)
+                route = Int32(
+                    ld_shared_u32(
+                        route_base + ((Int32(half_idx * 64) + local_row) << Int32(2))
+                    )
+                )
+                if route < live_routes:
+                    token = route // Int32(self.top_k)
+                    weight = topk_weights[route].to(Float32)
+                    v0, v1, v2, v3 = ld_shared_v4_u32(
+                        smem_base
+                        + local_row * Int32(EPI_F32_ROW_BYTES)
+                        + (vec << Int32(4))
+                    )
+                    dst = Int64(token) * Int64(self.hidden_size) + Int64(
+                        n_tile * Int32(256) + (vec << Int32(2))
+                    )
+                    red_add_global_v4_f32(
+                        get_ptr_as_int64(out_f32, dst),
+                        u32_as_f32(v0) * weight,
+                        u32_as_f32(v1) * weight,
+                        u32_as_f32(v2) * weight,
+                        u32_as_f32(v3) * weight,
+                    )
+            if cutlass.const_expr(half_idx == 0):
+                cute.arch.sync_threads()
+
+    @cute.jit
     def _store_fc2(
         self,
         acc,
@@ -1008,6 +1215,8 @@ class A4PackedPrefillGemm:
         out_q2: cute.Tensor,
         out_sf2: cute.Tensor,
         out_bf16: cute.Tensor,
+        out_f32: cute.Tensor,
+        topk_weights: cute.Tensor,
         live_routes: cutlass.Int32,
         gs_stride: cutlass.Int32,
     ):
@@ -1113,6 +1322,20 @@ class A4PackedPrefillGemm:
                         alpha,
                         q_gscale[expert * gs_stride].to(Float32),
                     )
+                elif cutlass.const_expr(self.fused_sum):
+                    self._store_fc2_fused_sum(
+                        acc,
+                        out_f32,
+                        topk_weights,
+                        smem_base,
+                        tid,
+                        lane,
+                        m_warp,
+                        slot,
+                        n_tile,
+                        live_routes,
+                        alpha,
+                    )
                 else:
                     self._store_fc2(
                         acc,
@@ -1208,12 +1431,21 @@ class W4A16A4PrefillLaunches:
     fc2: object
     topk_sum: dict[torch.dtype, object]
     route_pack: object
+    fused_sum: bool = False
+    zero_accum: object | None = None
+    cast_out: object | None = None
 
     def carriers(self) -> tuple[object, ...]:
+        extra = ()
+        if self.zero_accum is not None:
+            extra += (self.zero_accum,)
+        if self.cast_out is not None:
+            extra += (self.cast_out,)
         return (
             self.quant,
             self.fc1,
             self.fc2,
+            *extra,
             *self.topk_sum.values(),
             *self.route_pack.carriers(),
         )
@@ -1223,9 +1455,12 @@ class W4A16A4PrefillLaunches:
         return _carve_layout(self, int(tokens))[-1]
 
     def fits_buffers(self, tokens: int, cache13_bytes: int, cache2_bytes: int) -> bool:
-        return cache13_bytes >= int(
-            tokens
-        ) * self.topk * self.hidden_size * 2 and cache2_bytes >= self.scratch_bytes(
+        min_cache13 = (
+            int(tokens) * self.hidden_size * 4
+            if self.fused_sum
+            else int(tokens) * self.topk * self.hidden_size * 2
+        )
+        return cache13_bytes >= min_cache13 and cache2_bytes >= self.scratch_bytes(
             tokens
         )
 
@@ -1246,6 +1481,7 @@ def _compile_a4_kernels(
     warps: int,
     swiglu_limit: float | None,
     swiglu_clamp_after_silu: bool = False,
+    fused_sum: bool = False,
 ):
     from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
     from b12x._lib.utils.device import current_cuda_stream
@@ -1255,11 +1491,12 @@ def _compile_a4_kernels(
         int(intermediate_size),
         int(topk),
         bool(fast_math),
-        6,
+        7,
         int(terms),
         warps,
         swiglu_limit,
         swiglu_clamp_after_silu,
+        bool(fused_sum),
     )
     stream = current_cuda_stream()
     quant = b12x_compile(
@@ -1276,6 +1513,7 @@ def _compile_a4_kernels(
     )
     gemms = []
     for phase in ("fc1", "fc2"):
+        phase_fused_sum = bool(fused_sum) and phase == "fc2"
         gemms.append(
             b12x_compile(
                 A4PackedPrefillGemm(
@@ -1288,6 +1526,7 @@ def _compile_a4_kernels(
                     warps=warps,
                     swiglu_limit=swiglu_limit,
                     swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                    fused_sum=phase_fused_sum,
                 ),
                 _fake(cutlass.Uint32),
                 _fake(cutlass.Uint32, 4),
@@ -1306,16 +1545,41 @@ def _compile_a4_kernels(
                 _fake(cutlass.Uint32),
                 _fake(cutlass.Uint32, 4),
                 _fake(cutlass.BFloat16),
+                _fake(cutlass.Float32),
+                _fake(cutlass.Float32, 4),
                 Int32(1),
                 Int32(1),
                 Int32(1),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    f"moe.w4a16.a4_prefill.{phase}", 5, key
+                    f"moe.w4a16.a4_prefill.{phase}", 6, key
                 ),
             )
         )
-    return quant, gemms[0], gemms[1]
+    zero_accum = None
+    cast_out = None
+    if fused_sum:
+        aux_key = (int(hidden_size), 1)
+        zero_accum = b12x_compile(
+            A4PackedZeroF32(hidden_size=hidden_size),
+            _fake(cutlass.Float32),
+            Int32(1),
+            stream,
+            compile_spec=KernelCompileSpec.from_key(
+                "moe.w4a16.a4_prefill.zero_f32", 1, aux_key
+            ),
+        )
+        cast_out = b12x_compile(
+            A4PackedF32ToBF16(hidden_size=hidden_size),
+            _fake(cutlass.Float32),
+            _fake(cutlass.BFloat16),
+            Int32(1),
+            stream,
+            compile_spec=KernelCompileSpec.from_key(
+                "moe.w4a16.a4_prefill.cast_f32_bf16", 1, aux_key
+            ),
+        )
+    return quant, gemms[0], gemms[1], zero_accum, cast_out
 
 
 def compile_w4a16_a4_prefill(
@@ -1332,13 +1596,15 @@ def compile_w4a16_a4_prefill(
     warps: int = NUM_WARPS,
     swiglu_limit: float | None = None,
     swiglu_clamp_after_silu: bool = False,
+    fused_sum: bool = False,
 ) -> W4A16A4PrefillLaunches:
     from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import compile_w4a16_topk_sum
     from b12x.moe._shared.kernels.w4a16.route_pack import (
         compile_w4a16_route_pack_launches,
     )
 
-    quant, fc1, fc2 = _compile_a4_kernels(
+    use_fused_sum = bool(fused_sum) and int(topk) >= 2
+    quant, fc1, fc2, zero_accum, cast_out = _compile_a4_kernels(
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
         topk=topk,
@@ -1347,18 +1613,23 @@ def compile_w4a16_a4_prefill(
         warps=warps,
         swiglu_limit=swiglu_limit,
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+        fused_sum=use_fused_sum,
     )
-    topk_sum = {
-        ids_dtype: compile_w4a16_topk_sum(
-            m=tokens,
-            topk=topk,
-            hidden_size=hidden_size,
-            element_dtype="bf16",
-            apply_topk_weights=True,
-            route_ids_dtype=ids_dtype,
-        )
-        for ids_dtype in (torch.int32, torch.int64)
-    }
+    topk_sum = (
+        {}
+        if use_fused_sum
+        else {
+            ids_dtype: compile_w4a16_topk_sum(
+                m=tokens,
+                topk=topk,
+                hidden_size=hidden_size,
+                element_dtype="bf16",
+                apply_topk_weights=True,
+                route_ids_dtype=ids_dtype,
+            )
+            for ids_dtype in (torch.int32, torch.int64)
+        }
+    )
     route_pack = compile_w4a16_route_pack_launches(
         tokens=tokens,
         topk=topk,
@@ -1379,6 +1650,9 @@ def compile_w4a16_a4_prefill(
         fc2=fc2,
         topk_sum=topk_sum,
         route_pack=route_pack,
+        fused_sum=use_fused_sum,
+        zero_accum=zero_accum,
+        cast_out=cast_out,
     )
 
 
@@ -1441,12 +1715,14 @@ def run_w4a16_a4_prefill(
     intermediate_cache2: torch.Tensor,
     output: torch.Tensor,
     launches: W4A16A4PrefillLaunches,
+    prefill_sum_accum: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Route pack (128) -> NVFP4 quant -> A4 FC1 -> A4 FC2 -> FP32-weighted top-k sum.
 
     Every buffer is a view of caller scratch: ``intermediate_cache2`` holds the
-    NVFP4 activations and the route pack, ``intermediate_cache13`` the per-route
-    BF16 FC2 rows.
+    NVFP4 activations and the route pack, ``intermediate_cache13`` holds the
+    per-route BF16 FC2 rows (or the FP32 accumulation buffer when
+    ``launches.fused_sum`` is enabled and ``prefill_sum_accum`` is omitted).
     """
     from cutlass.cute.runtime import make_ptr
 
@@ -1469,7 +1745,23 @@ def run_w4a16_a4_prefill(
     x_sf, x_sf2 = _planes(x_sf, launches.terms)
     act_q, act_q2 = _planes(act_q, launches.terms)
     act_sf, act_sf2 = _planes(act_sf, launches.terms)
-    y = intermediate_cache13.view(-1).narrow(0, 0, routes * launches.hidden_size)
+    a1 = a1_gscale.view(-1)
+    a2 = a2_gscale.view(-1)
+    tw = topk_weights.view(-1)
+    cache13_u8 = intermediate_cache13.view(-1).view(torch.uint8)
+    if launches.fused_sum:
+        if prefill_sum_accum is not None:
+            accum_f32 = prefill_sum_accum.view(-1).narrow(
+                0, 0, tokens * launches.hidden_size
+            )
+        else:
+            accum_f32 = cache13_u8.narrow(
+                0, 0, tokens * launches.hidden_size * 4
+            ).view(torch.float32)
+        y = output.view(-1)
+    else:
+        y = intermediate_cache13.view(-1).narrow(0, 0, routes * launches.hidden_size)
+        accum_f32 = a1
     pack_topk_routes_by_expert(
         topk_ids,
         A4_PREFILL_ROUTE_BLOCK,
@@ -1488,14 +1780,18 @@ def run_w4a16_a4_prefill(
         )
 
     stream = current_cuda_stream()
-    a1 = a1_gscale.view(-1)
-    a2 = a2_gscale.view(-1)
     gs_stride = Int32(0 if a2.numel() == 1 else 1)
     w13 = prepared.w13.view(torch.int32)
     w2 = prepared.w2.view(torch.int32)
     s13 = prepared.w13_scale.view(torch.uint8)
     s2 = prepared.w2_scale.view(torch.uint8)
     u32 = cutlass.Uint32
+    if launches.fused_sum:
+        launches.zero_accum(
+            ptr(cutlass.Float32, accum_f32),
+            Int32(tokens),
+            stream,
+        )
     launches.quant(
         ptr(cutlass.BFloat16, a),
         ptr(cutlass.Float32, a1, 4),
@@ -1524,6 +1820,8 @@ def run_w4a16_a4_prefill(
         ptr(u32, act_q2),
         ptr(u32, act_sf2, 4),
         ptr(cutlass.BFloat16, y),
+        ptr(cutlass.Float32, accum_f32),
+        ptr(cutlass.Float32, tw, 4),
         Int32(routes),
         gs_stride,
         Int32(launches.grid),
@@ -1547,30 +1845,42 @@ def run_w4a16_a4_prefill(
         ptr(u32, act_q2),
         ptr(u32, act_sf2, 4),
         ptr(cutlass.BFloat16, y),
+        ptr(cutlass.Float32, accum_f32),
+        ptr(cutlass.Float32, tw, 4),
         Int32(routes),
         gs_stride,
         Int32(launches.grid),
         stream,
     )
-    _w4a16_topk_sum_launch_flat(
-        y,
-        output.view(-1),
-        tokens,
-        launches.topk,
-        launches.hidden_size,
-        "bf16",
-        torch.cuda.current_stream().cuda_stream,
-        topk_weights=topk_weights.view(-1),
-        route_expert_ids=topk_ids.view(-1),
-        num_experts=launches.num_experts,
-        launcher=launches.topk_sum[topk_ids.dtype],
-    )
+    if launches.fused_sum:
+        launches.cast_out(
+            ptr(cutlass.Float32, accum_f32),
+            ptr(cutlass.BFloat16, output),
+            Int32(tokens),
+            stream,
+        )
+    else:
+        _w4a16_topk_sum_launch_flat(
+            y,
+            output.view(-1),
+            tokens,
+            launches.topk,
+            launches.hidden_size,
+            "bf16",
+            torch.cuda.current_stream().cuda_stream,
+            topk_weights=tw,
+            route_expert_ids=topk_ids.view(-1),
+            num_experts=launches.num_experts,
+            launcher=launches.topk_sum[topk_ids.dtype],
+        )
     return output
 
 
 __all__ = [
+    "A4PackedF32ToBF16",
     "A4PackedPrefillGemm",
     "A4PackedQuantize",
+    "A4PackedZeroF32",
     "PI",
     "WORD_ORDER",
     "W4A16A4PrefillLaunches",

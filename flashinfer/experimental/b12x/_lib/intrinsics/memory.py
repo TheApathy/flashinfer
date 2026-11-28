@@ -925,6 +925,33 @@ def st_shared_u64(smem_addr: Int32, value: Uint64, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def st_shared_v2_f32(
+    smem_addr: Int32,
+    v0: Float32,
+    v1: Float32,
+    *,
+    loc=None,
+    ip=None,
+):
+    """Store 64 bits (2 x float32) to shared memory. smem_addr must be 8-byte aligned."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(smem_addr).ir_value(loc=loc, ip=ip),
+            Float32(v0).ir_value(loc=loc, ip=ip),
+            Float32(v1).ir_value(loc=loc, ip=ip),
+        ],
+        "st.shared.v2.f32 [$0], {$1, $2};",
+        "r,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def st_shared_v4_u32(
     smem_addr: Int32,
     v0: Uint32,
