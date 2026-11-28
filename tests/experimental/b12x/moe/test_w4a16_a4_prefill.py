@@ -1078,3 +1078,63 @@ def test_a4_prefill_fused_sum_cpu_contract():
     assert not launches.fits_buffers(
         4096, 4096 * 2560 * 4 - 4, launches.scratch_bytes(4096)
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("warps", (8, 16))
+def test_a4_prefill_fused_sum_matches_emulation(warps):
+    device = require_b12x()
+    from b12x.moe import fused_moe as moe
+    from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+        compile_w4a16_a4_prefill,
+        run_w4a16_a4_prefill,
+    )
+
+    case = _make_case(31)
+    case["plan"] = moe.plan_weights(
+        source=case["plan"].source,
+        activation=replace(case["plan"].activation, a4_prefill=True),
+        geometry=case["plan"].geometry,
+    )
+    a1g, a2g = _scales(case)
+    experts = _prepare(case, a1g, a2g)
+    prepared = experts._impl.representation.value
+    tokens = 256
+    x, ids, wts = _inputs(tokens, 37)
+    ordinal = torch.cuda.current_device() if device.index is None else device.index
+    sms = torch.cuda.get_device_properties(ordinal).multi_processor_count
+    launches = compile_w4a16_a4_prefill(
+        tokens=tokens,
+        topk=TOPK,
+        hidden_size=H,
+        intermediate_size=I,
+        num_experts=E,
+        sms=sms,
+        ordinal=ordinal,
+        fast_math=True,
+        terms=1,
+        warps=warps,
+        fused_sum=True,
+    )
+    assert launches.fused_sum is True
+    assert launches.zero_accum is not None and launches.cast_out is not None
+    # Verify fused_sum works with a minimal tokens * H * 4 byte cache13 buffer.
+    cache13 = torch.empty(tokens * H * 2, dtype=torch.bfloat16, device=device)
+    cache2 = torch.empty(launches.scratch_bytes(tokens), dtype=torch.uint8, device=device)
+    out = torch.empty_like(x)
+    run_w4a16_a4_prefill(
+        x,
+        prepared,
+        wts,
+        ids,
+        a1_gscale=experts._impl.a1_gscale,
+        a2_gscale=experts._impl.a2_gscale,
+        intermediate_cache13=cache13,
+        intermediate_cache2=cache2,
+        output=out,
+        launches=launches,
+    )
+    torch.cuda.synchronize()
+    expected = _emulate(case, x, ids, wts, a1g, a2g, 1)
+    relative = ((out.double() - expected).norm() / expected.norm()).item()
+    assert relative < 4e-3, (warps, relative)

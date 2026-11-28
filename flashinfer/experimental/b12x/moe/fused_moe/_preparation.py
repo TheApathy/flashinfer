@@ -809,6 +809,11 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                 intermediate_size=core.n,
             )
         ):
+            l2_cache_bytes = int(getattr(props, "L2_cache_size", 0) or 0)
+            a4_fused_sum_fits_l2 = (
+                l2_cache_bytes > 0
+                and int(tokens) * int(core.k) * 4 <= l2_cache_bytes // 2
+            )
             a4_args = dict(
                 tokens=tokens,
                 topk=core.num_topk,
@@ -823,7 +828,9 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                 swiglu_limit=core.swiglu_limit,
                 swiglu_clamp_after_silu=core.swiglu_clamp_after_silu,
                 fused_sum=bool(
-                    core.prefill_fused_sum_fp32 and not caps.deterministic_output
+                    core.prefill_fused_sum_fp32
+                    and not caps.deterministic_output
+                    and a4_fused_sum_fits_l2
                 ),
             )
             a4_prefill = compile_w4a16_a4_prefill(
