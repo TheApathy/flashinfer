@@ -385,11 +385,28 @@ def _validate_w4a16_launch(query, config):
         config.w4a16_block_size_m,
         config.w4a16_pipeline_stages,
     )
+    det_fp4_w4a16 = bool(
+        query.deterministic_output
+        and config.backend == "w4a16"
+        and query.source_format in ("modelopt_nvfp4", "fp4_e8m0_k32")
+    )
+    canonical_det_tile = (
+        _deterministic_w4a16_tile_config(query) if det_fp4_w4a16 else None
+    )
     if (
         all(value is None for value in knobs)
         and config.w4a16_fc1_pipeline_stages is None
     ):
+        if canonical_det_tile is not None:
+            raise ValueError(
+                "deterministic W4A16 requires an explicit canonical w4a16_tile_config"
+            )
         return
+    if canonical_det_tile is not None and config.w4a16_tile_config != canonical_det_tile:
+        raise ValueError(
+            "deterministic W4A16 requires the canonical M-invariant tile config "
+            f"{canonical_det_tile}, got {config.w4a16_tile_config}"
+        )
     is_block_codec = query.source_format in BLOCK_CODECS
     if config.backend != "w4a16" or not (
         is_block_codec or query.source_format in ("modelopt_nvfp4", "fp4_e8m0_k32")
@@ -1048,6 +1065,40 @@ def _default_config(
             and query.controls.get("dynamic_nvfp4_materialized") is not False
         ),
     )
+    if (
+        query.deterministic_output
+        and config.backend == "w4a16"
+        and query.source_format in ("modelopt_nvfp4", "fp4_e8m0_k32")
+    ):
+        canonical_tile = _deterministic_w4a16_tile_config(query)
+        if canonical_tile is not None:
+            preferred_block = (
+                query.w4a16_block_size_m
+                if query.w4a16_block_size_m is not None
+                else (8 if query.num_tokens <= 8 else 16)
+            )
+            chosen = None
+            for block, stages in (
+                (preferred_block, 3),
+                (preferred_block, 2),
+                (8, 3),
+                (8, 2),
+            ):
+                candidate = replace(
+                    config,
+                    w4a16_route_mode="packed",
+                    w4a16_tile_config=canonical_tile,
+                    w4a16_block_size_m=block,
+                    w4a16_pipeline_stages=stages,
+                )
+                try:
+                    _validate_w4a16_launch(query, candidate)
+                except ValueError:
+                    continue
+                chosen = candidate
+                break
+            if chosen is not None:
+                config = chosen
     return config
 
 
@@ -1237,6 +1288,7 @@ def _tuning_parameters(query, device):
             canonical_tile = _deterministic_w4a16_tile_config(query)
             tiles = (canonical_tile,) if canonical_tile is not None else ()
         else:
+            canonical_tile = None
             tiles = tuple(
                 a + b
                 for a, b in product(_W4A16_MOE_TILES, repeat=2)
@@ -1247,13 +1299,21 @@ def _tuning_parameters(query, device):
             if query.w4a16_block_size_m is not None
             else (8, 16, 32, 48, 64)
         )
-        w4a16_values = {
-            "w4a16_tile_config": (None, *tiles),
-            "w4a16_block_size_m": (None, *blocks),
-            "w4a16_pipeline_stages": (None, 2, 3, 4, 5),
-        }
-        if query.deterministic_output:
-            w4a16_values["w4a16_route_mode"] = ("packed",)
+        if query.deterministic_output and canonical_tile is not None:
+            w4a16_values = {
+                "w4a16_route_mode": ("packed",),
+                "w4a16_tile_config": tiles,
+                "w4a16_block_size_m": blocks,
+                "w4a16_pipeline_stages": (2, 3, 4, 5),
+            }
+        else:
+            w4a16_values = {
+                "w4a16_tile_config": (None, *tiles),
+                "w4a16_block_size_m": (None, *blocks),
+                "w4a16_pipeline_stages": (None, 2, 3, 4, 5),
+            }
+            if query.deterministic_output:
+                w4a16_values["w4a16_route_mode"] = ("packed",)
     if (
         query.source_format == "fp4_e8m0_k32"
         and query.io_dtype == "bfloat16"
@@ -1456,7 +1516,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=74,
+    candidate_contract_version=75,
     knobs=(
         Knob(
             name="backend",

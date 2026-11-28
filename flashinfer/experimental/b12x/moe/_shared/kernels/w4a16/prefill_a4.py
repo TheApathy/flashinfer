@@ -54,12 +54,15 @@ from cutlass.cutlass_dsl import Float32, Int32, Int64, T, Uint32, Uint64, dsl_us
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled, pack_f32x2_to_bfloat2
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
+    cp_async4_shared_global_l2hint,
     cp_async_u32_shared_global,
+    create_l2_evict_first_policy,
     get_ptr_as_int64,
     ld_global_nc_v4_u32,
     ld_shared_v2_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
+    st_global_cs_v4_u32,
     st_global_u32,
     st_global_v4_u32,
     st_shared_v4_u32,
@@ -488,16 +491,16 @@ class A4PackedPrefillGemm:
     # -- staging -------------------------------------------------------------------
 
     @cute.jit
-    def _copy_chunk(self, dst, src, n_tile, chunk):
+    def _copy_chunk(self, dst, src, n_tile, chunk, cache_policy: Uint64):
         if cutlass.const_expr(self.fc1_half_slab):
             if n_tile * Int32(2) + (chunk & Int32(1)) < Int32(
                 self.intermediate_size // 64
             ):
-                cp_async4_shared_global(dst, src)
+                cp_async4_shared_global_l2hint(dst, src, cache_policy)
             else:
                 st_shared_v4_u32(dst, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
         else:
-            cp_async4_shared_global(dst, src)
+            cp_async4_shared_global_l2hint(dst, src, cache_policy)
 
     @cute.jit
     def _issue(
@@ -513,6 +516,7 @@ class A4PackedPrefillGemm:
         scales_u8,
         expert: Int32,
         n_tile: Int32,
+        weight_policy: Uint64,
     ):
         """Stage one K64 slice of live activations, packed weights, and scales."""
         for src, dst, live in a_desc:
@@ -531,6 +535,7 @@ class A4PackedPrefillGemm:
                 src + Int64(k_tile) * Int64((TILE_K // 16) * (self.size_n // 64) * 512),
                 n_tile,
                 chunk,
+                weight_policy,
             )
         if tid < Int32((TILE_K // 16) * 4 * 4):
             self._copy_chunk(
@@ -538,6 +543,7 @@ class A4PackedPrefillGemm:
                 s_src + Int64(k_tile) * Int64((TILE_K // 16) * self.size_n),
                 n_tile,
                 (tid >> Int32(2)) & Int32(3),
+                weight_policy,
             )
 
     # -- mainloop ------------------------------------------------------------------
@@ -671,6 +677,9 @@ class A4PackedPrefillGemm:
         sfa_frag = Int32(A_STAGE_BYTES) + ((row0 + (h << Int32(3))) << Int32(2))
         # Live 16-row blocks among this warp's (warp-uniform).
         warp_live = live_blocks - m_warp * Int32(self.mb_per_warp)
+        # Stream single-use expert weights/scales with L2::evict_first so they
+        # do not evict multi-CTA reused x_q / act_q activation slices from L2.
+        weight_policy = create_l2_evict_first_policy()
 
         for p in cutlass.range_constexpr(self.stages - 1):
             if Int32(p) < Int32(self.k_tiles):
@@ -686,6 +695,7 @@ class A4PackedPrefillGemm:
                     scales_u8,
                     expert,
                     n_tile,
+                    weight_policy,
                 )
             cute.arch.cp_async_commit_group()
         rd_base = smem_base
@@ -709,6 +719,7 @@ class A4PackedPrefillGemm:
                     scales_u8,
                     expert,
                     n_tile,
+                    weight_policy,
                 )
             cute.arch.cp_async_commit_group()
             if warp_live > Int32(0):
@@ -734,16 +745,9 @@ class A4PackedPrefillGemm:
         warp_live: Int32,
         acc,
     ):
-        # B registers [jj][t][j]: one PRMT of the e = 0 / 1 words per register.
-        breg = cute.make_rmem_tensor((16,), Uint32)
-        for j in cutlass.range_constexpr(2):
-            w0 = ld_shared_v4_u32(rd_base + b_frag[j][0])
-            w1 = ld_shared_v4_u32(rd_base + b_frag[j][1])
-            for jj in cutlass.range_constexpr(4):
-                breg[(jj * 2 + 0) * 2 + j] = prmt_b32(w0[jj], w1[jj], Uint32(0x6420))
-                breg[(jj * 2 + 1) * 2 + j] = prmt_b32(w0[jj], w1[jj], Uint32(0x7531))
-        # SFB [jj][t]: byte g of K16 row g, column 16 jj + 8 t + q. Row g's 8 bytes
-        # at 8 q are [jj0 c1, jj1 c1, jj0 c2, jj1 c2 | jj2 c1, jj3 c1, jj2 c2, jj3 c2].
+        # Compute SFB [jj][t] before loading B registers so lo/hi temporaries
+        # die before the 16-register B fragment becomes live (keeps warps=16
+        # within the 128-reg/thread SM121 cap with zero stack spills).
         sfb = cute.make_rmem_tensor((8,), Uint32)
         lo = cute.make_rmem_tensor((4,), Uint32)
         hi = cute.make_rmem_tensor((4,), Uint32)
@@ -762,6 +766,14 @@ class A4PackedPrefillGemm:
             sfb[(2 * half + 1) * 2 + 0] = prmt_b32(p01_lo, p23_lo, Uint32(0x7632))
             sfb[(2 * half + 0) * 2 + 1] = prmt_b32(p01_hi, p23_hi, Uint32(0x5410))
             sfb[(2 * half + 1) * 2 + 1] = prmt_b32(p01_hi, p23_hi, Uint32(0x7632))
+        # B registers [jj][t][j]: one PRMT of the e = 0 / 1 words per register.
+        breg = cute.make_rmem_tensor((16,), Uint32)
+        for j in cutlass.range_constexpr(2):
+            w0 = ld_shared_v4_u32(rd_base + b_frag[j][0])
+            w1 = ld_shared_v4_u32(rd_base + b_frag[j][1])
+            for jj in cutlass.range_constexpr(4):
+                breg[(jj * 2 + 0) * 2 + j] = prmt_b32(w0[jj], w1[jj], Uint32(0x6420))
+                breg[(jj * 2 + 1) * 2 + j] = prmt_b32(w0[jj], w1[jj], Uint32(0x7531))
         self._mma_block(rd_base, a_frag, sfa_frag, breg, sfb, acc, 0)
         for mb in cutlass.range_constexpr(1, self.mb_per_warp):
             if warp_live > Int32(mb):
@@ -870,7 +882,9 @@ class A4PackedPrefillGemm:
                 dst = Int64(route) * Int64(self.hidden_size) + Int64(
                     n_tile * Int32(256) + (vec << Int32(3))
                 )
-                st_global_v4_u32(get_ptr_as_int64(out_bf16, dst), v0, v1, v2, v3)
+                # Streaming store avoids write-allocating the 210 MiB per-route
+                # FC2 buffer into L2 and evicting multi-CTA reused act_q tiles.
+                st_global_cs_v4_u32(get_ptr_as_int64(out_bf16, dst), v0, v1, v2, v3)
 
     @cute.jit
     def _store_fc1(
@@ -1241,7 +1255,7 @@ def _compile_a4_kernels(
         int(intermediate_size),
         int(topk),
         bool(fast_math),
-        5,
+        6,
         int(terms),
         warps,
         swiglu_limit,

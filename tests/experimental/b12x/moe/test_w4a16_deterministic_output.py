@@ -319,12 +319,31 @@ def test_w4a16_deterministic_tuning_pins_tile_and_disables_a4_prefill():
         space = _tuning._tuning_parameters(query, device)
         tile_knob = next(k for k in space.knobs if k.name == "w4a16_tile_config")
         route_knob = next(k for k in space.knobs if k.name == "w4a16_route_mode")
-        assert tile_knob.values == (None, (64, 256, 64, 256))
+        assert tile_knob.values == ((64, 256, 64, 256),)
         assert route_knob.values == ("packed",)
 
-        config = MoeDecodeConfig(
-            backend="w4a16", route_planner="internal", max_active_clusters=None
-        )
+        default_cfg = _tuning._default_config(query, device)
+        assert default_cfg.w4a16_route_mode == "packed"
+        assert default_cfg.w4a16_tile_config == (64, 256, 64, 256)
+        assert default_cfg.w4a16_block_size_m is not None
+        assert default_cfg.w4a16_pipeline_stages is not None
+        _tuning.validate_moe_decode_config(query, default_cfg, device)
+
+        import pytest
+
+        with pytest.raises(ValueError, match="canonical w4a16_tile_config"):
+            _tuning.validate_moe_decode_config(
+                query,
+                MoeDecodeConfig(
+                    backend="w4a16",
+                    route_planner="internal",
+                    max_active_clusters=None,
+                    w4a16_route_mode="packed",
+                ),
+                device,
+            )
+
+        config = default_cfg
         weight_plan = _impl.plan_b12x_fp4_moe_weights(
             quant_modes=("w4a16",),
             source_format="modelopt_nvfp4",
