@@ -1028,7 +1028,25 @@ def create_l2_evict_first_policy(*, loc=None, ip=None) -> Uint64:
             [],
             "createpolicy.fractional.L2::evict_first.b64 $0, 1.0;",
             "=l",
-            has_side_effects=True,
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def create_l2_evict_normal_policy(*, loc=None, ip=None) -> Uint64:
+    """Create an L2 evict-normal policy for multi-CTA reused tiles."""
+    return Uint64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "createpolicy.fractional.L2::evict_normal.b64 $0, 1.0;",
+            "=l",
+            has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,

@@ -57,6 +57,7 @@ from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global_l2hint,
     cp_async_u32_shared_global,
     create_l2_evict_first_policy,
+    create_l2_evict_normal_policy,
     get_ptr_as_int64,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
@@ -74,6 +75,7 @@ from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.conversion import fp8_e4m3_to_f32
 from b12x._lib.intrinsics.atomics import (
     ld_shared_u32,
+    red_add_global_v4_bf16x2,
     red_add_global_v4_f32,
     st_shared_u32,
 )
@@ -465,6 +467,67 @@ class A4PackedF32ToBF16:
             st_global_cs_v4_u32(dst_base, p0, p1, p2, p3)
 
 
+class A4PackedZeroBF16:
+    """Zero a BF16 ``[rows, slice_cols]`` output column slice into L2."""
+
+    THREADS = 256
+
+    def __init__(self, *, hidden_size: int):
+        if hidden_size % 256:
+            raise ValueError("A4 packed BF16 zero needs hidden_size % 256 == 0")
+        self.hidden_size = int(hidden_size)
+        self.vecs_per_row = self.hidden_size // 8
+
+    @property
+    def __cache_key__(self) -> tuple[object, ...]:
+        return (self.hidden_size, 1)
+
+    @cute.jit
+    def __call__(
+        self,
+        out_bf16: cute.Tensor,
+        rows: cutlass.Int32,
+        col_start: cutlass.Int32,
+        slice_cols: cutlass.Int32,
+        stream: cuda.CUstream,
+    ):
+        vecs_per_row = slice_cols >> Int32(3)
+        vecs = rows * vecs_per_row
+        self.kernel(out_bf16, vecs, vecs_per_row, col_start).launch(
+            grid=((vecs + Int32(self.THREADS - 1)) // Int32(self.THREADS), 1, 1),
+            block=[self.THREADS, 1, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        out_bf16: cute.Tensor,
+        vecs: cutlass.Int32,
+        vecs_per_row: cutlass.Int32,
+        col_start: cutlass.Int32,
+    ):
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        idx = Int32(bidx) * Int32(self.THREADS) + Int32(tidx)
+        if idx < vecs:
+            row = idx // vecs_per_row
+            col = (idx - row * vecs_per_row) << Int32(3)
+            z = Uint32(0)
+            # Normal L2-allocating store warms the BF16 column slice into L2
+            # right before the FC2 BF16x8 atomic reduction wave.
+            st_global_v4_u32(
+                get_ptr_as_int64(
+                    out_bf16,
+                    Int64(row) * Int64(self.hidden_size) + Int64(col_start + col),
+                ),
+                z,
+                z,
+                z,
+                z,
+            )
+
+
 class A4PackedPrefillGemm:
     """One FC phase of the A4 prefill MoE over W4A16 packed weights.
 
@@ -497,6 +560,7 @@ class A4PackedPrefillGemm:
         swiglu_limit: float | None = None,
         swiglu_clamp_after_silu: bool = False,
         fused_sum: bool = False,
+        fused_sum_dtype: str = "fp32",
     ):
         if phase not in ("fc1", "fc2"):
             raise ValueError(f"unknown A4 prefill phase {phase!r}")
@@ -508,9 +572,13 @@ class A4PackedPrefillGemm:
             raise ValueError("warps must be 8 or 16")
         if fused_sum and phase != "fc2":
             raise ValueError("fused_sum is only valid for phase='fc2'")
+        if fused_sum_dtype not in ("fp32", "bf16"):
+            raise ValueError("fused_sum_dtype must be 'fp32' or 'bf16'")
         self.phase = phase
         self.fc1 = phase == "fc1"
         self.fused_sum = bool(fused_sum)
+        self.fused_sum_dtype = str(fused_sum_dtype)
+        self.fused_sum_bf16 = self.fused_sum and self.fused_sum_dtype == "bf16"
         self.hidden_size = int(hidden_size)
         self.intermediate_size = int(intermediate_size)
         self.fc1_half_slab = self.fc1 and self.intermediate_size % 128 != 0
@@ -564,6 +632,7 @@ class A4PackedPrefillGemm:
             TILE_K,
             self.warps,
             self.fused_sum,
+            self.fused_sum_dtype if self.fused_sum else "none",
         )
 
     @cute.jit
@@ -671,11 +740,11 @@ class A4PackedPrefillGemm:
             if live != Int32(0):
                 if cutlass.const_expr(self.fused_sum):
                     # Stream routed activations with L2::evict_first so the
-                    # <=16 MiB FP32 accumulator slice stays L2-pinned across experts.
+                    # L2-pinned accumulator slice stays resident across experts.
                     cp_async4_shared_global_l2hint(
                         stage_base + dst,
                         src + Int64(k_tile) * Int64(32),
-                        weight_policy,
+                        create_l2_evict_first_policy(),
                     )
                 else:
                     cp_async4_shared_global(
@@ -723,6 +792,7 @@ class A4PackedPrefillGemm:
         n_tile: Int32,
         live_blocks: Int32,
         acc,
+        cache_weights: Int32,
     ):
         route_base = smem_base + Int32(self.shared_bytes - ROUTE_BYTES)
         k16_rows = self.size_k // 16
@@ -834,9 +904,9 @@ class A4PackedPrefillGemm:
         sfa_frag = Int32(A_STAGE_BYTES) + ((row0 + (h << Int32(3))) << Int32(2))
         # Live 16-row blocks among this warp's (warp-uniform).
         warp_live = live_blocks - m_warp * Int32(self.mb_per_warp)
-        # Stream single-use expert weights/scales with L2::evict_first so they
-        # do not evict multi-CTA reused x_q / act_q activation slices from L2.
         weight_policy = create_l2_evict_first_policy()
+        if cache_weights != Int32(0):
+            weight_policy = create_l2_evict_normal_policy()
 
         for p in cutlass.range_constexpr(self.stages - 1):
             if Int32(p) < Int32(self.k_tiles):
@@ -1103,6 +1173,51 @@ class A4PackedPrefillGemm:
                 cute.arch.sync_threads()
 
     @cute.jit
+    def _store_fc2_fused_sum_bf16(
+        self,
+        acc,
+        out_bf16,
+        topk_weights,
+        smem_base: Int32,
+        tid: Int32,
+        lane: Int32,
+        m_warp: Int32,
+        slot: Int32,
+        n_tile: Int32,
+        live_routes: Int32,
+        alpha: Float32,
+    ):
+        """Reduce weighted BF16 FC2 rows directly into ``out_bf16[token, hidden]``."""
+        self._stage_epilogue(acc, smem_base, lane, m_warp, slot, alpha)
+        route_base = smem_base + Int32(self.shared_bytes - ROUTE_BYTES)
+        # 128 rows x 32 v4.bf16x2 vectors = 4096 coalesced 16-byte BF16x8 adds.
+        for i in cutlass.range_constexpr(BLOCK_M * 32 // self.threads):
+            idx = tid + Int32(i * self.threads)
+            row = idx >> Int32(5)
+            vec = idx & Int32(31)
+            route = Int32(ld_shared_u32(route_base + (row << Int32(2))))
+            if route < live_routes:
+                token = route // Int32(self.top_k)
+                weight = topk_weights[route].to(Float32)
+                v0, v1, v2, v3 = ld_shared_v4_u32(
+                    smem_base + row * Int32(EPI_ROW_BYTES) + (vec << Int32(4))
+                )
+                f0, f1 = bfloat2_to_float2_scaled(v0, weight)
+                f2, f3 = bfloat2_to_float2_scaled(v1, weight)
+                f4, f5 = bfloat2_to_float2_scaled(v2, weight)
+                f6, f7 = bfloat2_to_float2_scaled(v3, weight)
+                dst = Int64(token) * Int64(self.hidden_size) + Int64(
+                    n_tile * Int32(256) + (vec << Int32(3))
+                )
+                red_add_global_v4_bf16x2(
+                    get_ptr_as_int64(out_bf16, dst),
+                    pack_f32x2_to_bfloat2(f0, f1),
+                    pack_f32x2_to_bfloat2(f2, f3),
+                    pack_f32x2_to_bfloat2(f4, f5),
+                    pack_f32x2_to_bfloat2(f6, f7),
+                )
+
+    @cute.jit
     def _store_fc2(
         self,
         acc,
@@ -1290,7 +1405,6 @@ class A4PackedPrefillGemm:
             tiles = blocks * n_tile_count
         else:
             tiles = blocks * Int32(self.n_tiles)
-        slice_cols = n_tile_count * Int32(256)
         tile = Int32(bidx)
         while tile < tiles:
             if cutlass.const_expr(self.fused_sum):
@@ -1332,6 +1446,16 @@ class A4PackedPrefillGemm:
                     * Float32(PACKED_GLOBAL_LIFT)
                     / a_gscale[a_gs_idx].to(Float32)
                 )
+                # Cache expert weights in L2 when sibling M-blocks share the
+                # same expert; stream single-block experts with evict_first so
+                # they do not evict multi-CTA activations or accumulator slices.
+                has_sibling = Int32(0)
+                if block > Int32(0):
+                    if block_expert_ids[block - Int32(1)].to(Int32) == expert:
+                        has_sibling = Int32(1)
+                if block + Int32(1) < blocks:
+                    if block_expert_ids[block + Int32(1)].to(Int32) == expert:
+                        has_sibling = Int32(1)
 
                 acc = cute.make_rmem_tensor((self.acc_size,), Float32)
                 acc.fill(0.0)
@@ -1351,6 +1475,7 @@ class A4PackedPrefillGemm:
                     n_tile,
                     live_blocks,
                     acc,
+                    has_sibling,
                 )
                 cute.arch.cp_async_wait_group(0)
                 cute.arch.sync_threads()
@@ -1376,6 +1501,20 @@ class A4PackedPrefillGemm:
                         alpha,
                         q_gscale[expert * gs_stride].to(Float32),
                     )
+                elif cutlass.const_expr(self.fused_sum_bf16):
+                    self._store_fc2_fused_sum_bf16(
+                        acc,
+                        out_bf16,
+                        topk_weights,
+                        smem_base,
+                        tid,
+                        lane,
+                        m_warp,
+                        slot,
+                        n_tile,
+                        live_routes,
+                        alpha,
+                    )
                 elif cutlass.const_expr(self.fused_sum):
                     self._store_fc2_fused_sum(
                         acc,
@@ -1387,7 +1526,7 @@ class A4PackedPrefillGemm:
                         m_warp,
                         slot,
                         local_n_tile,
-                        slice_cols,
+                        n_tile_count * Int32(256),
                         live_routes,
                         alpha,
                     )
@@ -1502,6 +1641,32 @@ def a4_fused_sum_slice_tiles(
     return None
 
 
+def a4_fused_sum_bf16_slice_tiles(
+    tokens: int,
+    hidden_size: int,
+    l2_cache_bytes: int,
+) -> int | None:
+    """Return the column-slice width (in 256-col tiles) for L2-resident BF16x8
+    fused top-k reduction, or ``None`` when even a single tile exceeds L2/3.
+
+    Each 256-column BF16 slice is half the footprint of FP32 and eliminates the
+    intermediate scratch buffer and cast pass via ``red.v4.bf16x2.add.noftz``.
+    """
+    if (
+        l2_cache_bytes <= 0
+        or tokens <= 0
+        or hidden_size <= 0
+        or hidden_size % 256 != 0
+    ):
+        return None
+    n_tiles = int(hidden_size) // 256
+    tile_bytes = int(tokens) * 256 * 2
+    max_tiles = (int(l2_cache_bytes) // 3) // tile_bytes
+    if max_tiles >= 1:
+        return min(max_tiles, n_tiles)
+    return None
+
+
 @dataclass(frozen=True)
 class W4A16A4PrefillLaunches:
     """Compiled A4 prefill pipeline for one W4A16 capacity."""
@@ -1519,6 +1684,7 @@ class W4A16A4PrefillLaunches:
     topk_sum: dict[torch.dtype, object]
     route_pack: object
     fused_sum: bool = False
+    fused_sum_dtype: str = "fp32"
     fused_sum_slice_tiles: int = 0
     zero_accum: object | None = None
     cast_out: object | None = None
@@ -1550,7 +1716,10 @@ class W4A16A4PrefillLaunches:
 
     def fits_buffers(self, tokens: int, cache13_bytes: int, cache2_bytes: int) -> bool:
         if self.fused_sum:
-            min_cache13 = int(tokens) * (self.effective_slice_tiles() * 256) * 4
+            if self.fused_sum_dtype == "bf16":
+                min_cache13 = 0
+            else:
+                min_cache13 = int(tokens) * (self.effective_slice_tiles() * 256) * 4
         else:
             min_cache13 = int(tokens) * self.topk * self.hidden_size * 2
         return cache13_bytes >= min_cache13 and cache2_bytes >= self.scratch_bytes(
@@ -1575,21 +1744,28 @@ def _compile_a4_kernels(
     swiglu_limit: float | None,
     swiglu_clamp_after_silu: bool = False,
     fused_sum: bool = False,
+    fused_sum_dtype: str = "fp32",
 ):
     from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
     from b12x._lib.utils.device import current_cuda_stream
 
+    use_bf16_fused = bool(fused_sum) and fused_sum_dtype == "bf16"
+    # BF16x8 atomic FC2 is epilogue/atomic-latency-bound and benefits from 16
+    # warps/CTA to hide L2 reduction latency while FC1 retains caller warps.
+    fc2_warps = 16 if use_bf16_fused else int(warps)
     key = (
         int(hidden_size),
         int(intermediate_size),
         int(topk),
         bool(fast_math),
-        8,
+        10,
         int(terms),
-        warps,
+        int(warps),
         swiglu_limit,
         swiglu_clamp_after_silu,
         bool(fused_sum),
+        fused_sum_dtype if fused_sum else "none",
+        fc2_warps,
     )
     stream = current_cuda_stream()
     quant = b12x_compile(
@@ -1607,6 +1783,7 @@ def _compile_a4_kernels(
     gemms = []
     for phase in ("fc1", "fc2"):
         phase_fused_sum = bool(fused_sum) and phase == "fc2"
+        phase_warps = fc2_warps if phase == "fc2" else int(warps)
         gemms.append(
             b12x_compile(
                 A4PackedPrefillGemm(
@@ -1616,10 +1793,11 @@ def _compile_a4_kernels(
                     top_k=topk,
                     fast_math=fast_math,
                     terms=terms,
-                    warps=warps,
+                    warps=phase_warps,
                     swiglu_limit=swiglu_limit,
                     swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                     fused_sum=phase_fused_sum,
+                    fused_sum_dtype=fused_sum_dtype if phase_fused_sum else "fp32",
                 ),
                 _fake(cutlass.Uint32),
                 _fake(cutlass.Uint32, 4),
@@ -1647,13 +1825,26 @@ def _compile_a4_kernels(
                 Int32(1),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    f"moe.w4a16.a4_prefill.{phase}", 7, key
+                    f"moe.w4a16.a4_prefill.{phase}", 8, key
                 ),
             )
         )
     zero_accum = None
     cast_out = None
-    if fused_sum:
+    if use_bf16_fused:
+        aux_key = (int(hidden_size), 1)
+        zero_accum = b12x_compile(
+            A4PackedZeroBF16(hidden_size=hidden_size),
+            _fake(cutlass.BFloat16),
+            Int32(1),
+            Int32(0),
+            Int32(256),
+            stream,
+            compile_spec=KernelCompileSpec.from_key(
+                "moe.w4a16.a4_prefill.zero_bf16", 1, aux_key
+            ),
+        )
+    elif fused_sum:
         aux_key = (int(hidden_size), 2)
         zero_accum = b12x_compile(
             A4PackedZeroF32(hidden_size=hidden_size),
@@ -1696,6 +1887,7 @@ def compile_w4a16_a4_prefill(
     swiglu_limit: float | None = None,
     swiglu_clamp_after_silu: bool = False,
     fused_sum: bool = False,
+    fused_sum_dtype: str = "fp32",
     fused_sum_slice_tiles: int | None = None,
 ) -> W4A16A4PrefillLaunches:
     from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import compile_w4a16_topk_sum
@@ -1703,6 +1895,8 @@ def compile_w4a16_a4_prefill(
         compile_w4a16_route_pack_launches,
     )
 
+    if fused_sum_dtype not in ("fp32", "bf16"):
+        raise ValueError("fused_sum_dtype must be 'fp32' or 'bf16'")
     use_fused_sum = bool(fused_sum) and int(topk) >= 2
     n_tiles = int(hidden_size) // 256
     slice_tiles = (
@@ -1720,6 +1914,7 @@ def compile_w4a16_a4_prefill(
         swiglu_limit=swiglu_limit,
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         fused_sum=use_fused_sum,
+        fused_sum_dtype=fused_sum_dtype,
     )
     topk_sum = (
         {}
@@ -1757,6 +1952,7 @@ def compile_w4a16_a4_prefill(
         topk_sum=topk_sum,
         route_pack=route_pack,
         fused_sum=use_fused_sum,
+        fused_sum_dtype=fused_sum_dtype if use_fused_sum else "fp32",
         fused_sum_slice_tiles=slice_tiles,
         zero_accum=zero_accum,
         cast_out=cast_out,
@@ -1860,7 +2056,9 @@ def run_w4a16_a4_prefill(
     slice_tiles = launches.effective_slice_tiles()
     slice_elems = tokens * (slice_tiles * 256)
     if launches.fused_sum:
-        if prefill_sum_accum is not None:
+        if launches.fused_sum_dtype == "bf16":
+            accum_f32 = a1
+        elif prefill_sum_accum is not None:
             accum_f32 = prefill_sum_accum.view(-1).narrow(0, 0, slice_elems)
         else:
             accum_f32 = cache13_u8.narrow(0, 0, slice_elems * 4).view(torch.float32)
@@ -1929,7 +2127,47 @@ def run_w4a16_a4_prefill(
         Int32(launches.grid),
         stream,
     )
-    if launches.fused_sum:
+    if launches.fused_sum and launches.fused_sum_dtype == "bf16":
+        start = 0
+        while start < n_tiles:
+            count = min(slice_tiles, n_tiles - start)
+            # Warm the active BF16 output slice directly into L2 before FC2.
+            launches.zero_accum(
+                ptr(cutlass.BFloat16, output),
+                Int32(tokens),
+                Int32(start * 256),
+                Int32(count * 256),
+                stream,
+            )
+            launches.fc2(
+                ptr(u32, act_q),
+                ptr(u32, act_sf, 4),
+                ptr(u32, act_q2),
+                ptr(u32, act_sf2, 4),
+                ptr(cutlass.Int32, w2),
+                ptr(cutlass.Uint8, s2),
+                ptr(cutlass.Float32, prepared.w2_global_scale, 4),
+                ptr(cutlass.Float32, a2, 4),
+                ptr(cutlass.Float32, a2, 4),
+                ptr(cutlass.Int32, pir, 4),
+                ptr(cutlass.Int32, beid, 4),
+                ptr(cutlass.Int32, prc, 4),
+                ptr(u32, act_q),
+                ptr(u32, act_sf, 4),
+                ptr(u32, act_q2),
+                ptr(u32, act_sf2, 4),
+                ptr(cutlass.BFloat16, y),
+                ptr(cutlass.Float32, accum_f32),
+                ptr(cutlass.Float32, tw, 4),
+                Int32(routes),
+                gs_stride,
+                Int32(start),
+                Int32(count),
+                Int32(launches.grid),
+                stream,
+            )
+            start += count
+    elif launches.fused_sum:
         # Warm the <=16 MiB FP32 slice into L2 right before FC2 wave 0.
         first_cols = min(slice_tiles, n_tiles) * 256
         launches.zero_accum(
@@ -2027,10 +2265,12 @@ __all__ = [
     "A4PackedF32ToBF16",
     "A4PackedPrefillGemm",
     "A4PackedQuantize",
+    "A4PackedZeroBF16",
     "A4PackedZeroF32",
     "PI",
     "WORD_ORDER",
     "W4A16A4PrefillLaunches",
+    "a4_fused_sum_bf16_slice_tiles",
     "a4_fused_sum_slice_tiles",
     "a4_prefill_fits",
     "a4_prefill_enabled",

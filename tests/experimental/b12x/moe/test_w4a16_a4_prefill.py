@@ -1084,7 +1084,11 @@ def test_a4_prefill_fused_sum_cpu_contract():
     assert sliced.fits_buffers(4096, 4096 * 512 * 4, sliced.scratch_bytes(4096))
     assert not sliced.fits_buffers(4096, 4096 * 512 * 4 - 4, sliced.scratch_bytes(4096))
 
-    from b12x.moe._shared.kernels.w4a16.prefill_a4 import a4_fused_sum_slice_tiles
+    from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+        A4PackedZeroBF16,
+        a4_fused_sum_bf16_slice_tiles,
+        a4_fused_sum_slice_tiles,
+    )
 
     l2_24m = 24 * 1024 * 1024
     assert a4_fused_sum_slice_tiles(256, 2560, l2_24m) == 10
@@ -1096,18 +1100,31 @@ def test_a4_prefill_fused_sum_cpu_contract():
     assert a4_fused_sum_slice_tiles(4096, 2560, 0) is None
     assert a4_fused_sum_slice_tiles(4096, 384, l2_24m) is None
 
+    assert A4PackedZeroBF16(hidden_size=2560).vecs_per_row == 320
+    assert a4_fused_sum_bf16_slice_tiles(8192, 2560, l2_24m) == 2
+    assert a4_fused_sum_bf16_slice_tiles(16384, 2560, l2_24m) == 1
+    assert a4_fused_sum_bf16_slice_tiles(32768, 2560, l2_24m) is None
+    bf16_launches = replace(
+        launches, fused_sum_dtype="bf16", fused_sum_slice_tiles=1, cast_out=None
+    )
+    assert bf16_launches.fits_buffers(16384, 0, bf16_launches.scratch_bytes(16384))
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize(
-    "warps,hidden_size,slice_tiles",
+    "warps,hidden_size,fused_sum_dtype,slice_tiles",
     [
-        (8, H, None),
-        (16, H, None),
-        (8, H, 1),
-        (8, 768, 2),
+        (8, H, "fp32", None),
+        (16, H, "fp32", None),
+        (8, H, "fp32", 1),
+        (8, 768, "fp32", 2),
+        (8, H, "bf16", 1),
+        (8, 768, "bf16", 2),
     ],
 )
-def test_a4_prefill_fused_sum_matches_emulation(warps, hidden_size, slice_tiles):
+def test_a4_prefill_fused_sum_matches_emulation(
+    warps, hidden_size, fused_sum_dtype, slice_tiles
+):
     device = require_b12x()
     from b12x.moe import fused_moe as moe
     from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
@@ -1140,16 +1157,18 @@ def test_a4_prefill_fused_sum_matches_emulation(warps, hidden_size, slice_tiles)
         terms=1,
         warps=warps,
         fused_sum=True,
+        fused_sum_dtype=fused_sum_dtype,
         fused_sum_slice_tiles=slice_tiles,
     )
     assert launches.fused_sum is True
-    assert launches.zero_accum is not None and launches.cast_out is not None
+    assert launches.fused_sum_dtype == fused_sum_dtype
+    assert launches.zero_accum is not None
+    assert (launches.cast_out is None) == (fused_sum_dtype == "bf16")
     expected_slice = hidden_size // 256 if slice_tiles is None else slice_tiles
     assert launches.effective_slice_tiles() == expected_slice
-    # Verify fused_sum works with a minimal tokens * slice_cols * 4 byte cache13 buffer.
-    cache13 = torch.empty(
-        tokens * expected_slice * 256 * 2, dtype=torch.bfloat16, device=device
-    )
+    # Verify fused_sum works with minimal cache13 (0 bytes for bf16, slice bytes for fp32).
+    cache13_elems = 16 if fused_sum_dtype == "bf16" else tokens * expected_slice * 256 * 2
+    cache13 = torch.empty(cache13_elems, dtype=torch.bfloat16, device=device)
     cache2 = torch.empty(launches.scratch_bytes(tokens), dtype=torch.uint8, device=device)
     out = torch.empty_like(x)
     run_w4a16_a4_prefill(
@@ -1167,4 +1186,5 @@ def test_a4_prefill_fused_sum_matches_emulation(warps, hidden_size, slice_tiles)
     torch.cuda.synchronize()
     expected = _emulate(case, x, ids, wts, a1g, a2g, 1)
     relative = ((out.double() - expected).norm() / expected.norm()).item()
-    assert relative < 4e-3, (warps, hidden_size, slice_tiles, relative)
+    tol = 6e-3 if fused_sum_dtype == "bf16" else 4e-3
+    assert relative < tol, (warps, hidden_size, fused_sum_dtype, slice_tiles, relative)
