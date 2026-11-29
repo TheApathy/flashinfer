@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Parity, launch-geometry, and zero-scratch tests for b12x NVFP4 _quantize."""
 
 from __future__ import annotations

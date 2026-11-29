@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """CPU tests for BF16 GEMV SM121 warp-striping, streaming loads, and codegen."""
 
 from __future__ import annotations

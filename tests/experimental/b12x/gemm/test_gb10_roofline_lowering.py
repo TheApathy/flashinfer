@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """CPU lowering, candidate-space, and program-identity tests for low-SM Blackwell GEMM and GDN prefill."""
 
 from __future__ import annotations

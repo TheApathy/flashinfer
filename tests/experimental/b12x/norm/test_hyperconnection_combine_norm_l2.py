@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """Unit, parity, and microbenchmark tests for HyperConnection combine_norm L2 grid and warp tuning."""
 
 from __future__ import annotations

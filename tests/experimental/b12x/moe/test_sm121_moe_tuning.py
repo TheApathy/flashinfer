@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
+# SPDX-License-Identifier: Apache-2.0
+
 """SM121 MoE CSF defaults and W4A16 occupancy / A4-prefill warp tuning contract."""
 
 from __future__ import annotations
