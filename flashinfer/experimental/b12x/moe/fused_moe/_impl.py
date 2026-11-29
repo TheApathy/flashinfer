@@ -2766,6 +2766,12 @@ def _policy_micro_supported(query: MoeDecodeQuery) -> bool:
             swiglu_alpha=query.swiglu_alpha,
             swiglu_beta=query.swiglu_beta,
         )
+    if query.deterministic_output:
+        # Direct micro kernels cover only small token counts (M <= 8), so
+        # larger batches fall back to the unified dynamic kernel. Under
+        # deterministic_output=True keep every token count on dynamic so
+        # small decode/verification and larger batches share one numeric path.
+        return False
     return _band_runs_direct_micro(
         num_tokens=query.num_tokens,
         k=query.hidden_size,

@@ -596,3 +596,47 @@ def test_cuda_a4_prefill_warps_parity_and_bench():
         f"warps=8: {timings[8]:.3f} ms | warps=16: {timings[16]:.3f} ms | "
         f"speedup: {timings[8] / timings[16]:.2f}x"
     )
+
+
+def test_deterministic_nvfp4_moe_avoids_micro_backend_across_m():
+    for num_tokens in (1, 2, 6, 8, 12, 48, 128):
+        det_query = replace(
+            _qwen_w4a16_query(
+                num_tokens=num_tokens,
+                num_experts=512,
+                hidden_size=2560,
+                intermediate_size=640,
+                top_k=10,
+                csf_inline_scales=False,
+                a4_prefill=None,
+            ),
+            quant_mode="nvfp4",
+            quant_modes=("nvfp4",),
+            weight_layouts=("packed",),
+            w4a16_weight_layout=None,
+            w4a16_scale_format=None,
+            deterministic_output=True,
+        )
+        det_default = TUNING.configure(det_query, device=SM121, search=False).default
+        assert det_default.backend == "dynamic"
+        space = TUNING.parameter_space(det_query, device=SM121)
+        assert all(choice["backend"] != "micro" for choice in space.configurations())
+
+    fast_query = replace(
+        _qwen_w4a16_query(
+            num_tokens=6,
+            num_experts=512,
+            hidden_size=2560,
+            intermediate_size=640,
+            top_k=10,
+            csf_inline_scales=False,
+            a4_prefill=None,
+        ),
+        quant_mode="nvfp4",
+        quant_modes=("nvfp4",),
+        weight_layouts=("packed",),
+        w4a16_weight_layout=None,
+        w4a16_scale_format=None,
+        deterministic_output=False,
+    )
+    assert TUNING.configure(fast_query, device=SM121, search=False).default.backend == "micro"
