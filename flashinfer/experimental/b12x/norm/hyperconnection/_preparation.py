@@ -120,6 +120,9 @@ def _compile_hyperconnection(query_payload, config_payload, ordinal):
         packed = hidden % native._PackedCombineNorm._PACK_ELEMENTS == 0
         cls = native._PackedCombineNorm if packed else native._CombineNorm
         weight_dtype = getattr(torch, query.weight_dtype)
+        stream_residual = packed and native._stream_combine_norm_residual(
+            query.max_tokens, streams, hidden, native._device_l2_bytes(ordinal)
+        )
         return native._compile(
             (
                 "combine_norm_packed" if packed else "combine_norm",
@@ -128,13 +131,21 @@ def _compile_hyperconnection(query_payload, config_payload, ordinal):
                 str(weight_dtype),
                 query.zero_centered,
                 config.reduction_num_warps,
+                *(("stream_residual",) if stream_residual else ()),
             ),
             cls(
                 streams,
                 hidden,
                 query.zero_centered,
                 weight_dtype == torch.float32,
-                **({"threads": config.reduction_num_warps * 32} if packed else {}),
+                **(
+                    {
+                        "threads": config.reduction_num_warps * 32,
+                        "stream_residual": stream_residual,
+                    }
+                    if packed
+                    else {}
+                ),
             ),
             6,
             device,

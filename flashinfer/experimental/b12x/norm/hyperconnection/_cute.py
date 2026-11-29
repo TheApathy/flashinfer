@@ -20,8 +20,10 @@ from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled, pack_f32x2_to_
 from b12x._lib.intrinsics.reduction import block_reduce, warp_reduce
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
+    ld_global_cs_v4_u32,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
+    st_global_cs_v4_u32,
     st_global_v4_u32,
     u32_as_f32,
 )
@@ -745,6 +747,7 @@ class _PackedCombineNorm:
         zero_centered: bool = True,
         fp32_weight: bool = False,
         threads: int = 256,
+        stream_residual: bool = False,
     ) -> None:
         self._THREADS = int(threads)
         self._WARPS = self._THREADS // 32
@@ -752,6 +755,7 @@ class _PackedCombineNorm:
         self.hidden_size = int(hidden_size)
         self.zero_centered = bool(zero_centered)
         self.fp32_weight = bool(fp32_weight)
+        self.stream_residual = bool(stream_residual)
         self.packs = self.hidden_size // self._PACK_ELEMENTS
         self.items = (self.packs + self._THREADS - 1) // self._THREADS
 
@@ -837,7 +841,10 @@ class _PackedCombineNorm:
             pack = thread_i + Int32(item * self._THREADS)
             if pack < Int32(self.packs):
                 byte_offset = pack.to(Int64) * Int64(16)
-                state_words = ld_global_v4_u32(state_base + byte_offset)
+                if cutlass.const_expr(self.stream_residual):
+                    state_words = ld_global_cs_v4_u32(state_base + byte_offset)
+                else:
+                    state_words = ld_global_v4_u32(state_base + byte_offset)
                 output_words = ld_global_nc_v4_u32(output_base + byte_offset)
                 combined_words = cute.make_rmem_tensor((4,), Uint32)
                 for word in cutlass.range_constexpr(4):
@@ -857,13 +864,22 @@ class _PackedCombineNorm:
                     element = word * 2
                     rounded[item, element] = value_lo
                     rounded[item, element + 1] = value_hi
-                st_global_v4_u32(
-                    combined_base + byte_offset,
-                    combined_words[0],
-                    combined_words[1],
-                    combined_words[2],
-                    combined_words[3],
-                )
+                if cutlass.const_expr(self.stream_residual):
+                    st_global_cs_v4_u32(
+                        combined_base + byte_offset,
+                        combined_words[0],
+                        combined_words[1],
+                        combined_words[2],
+                        combined_words[3],
+                    )
+                else:
+                    st_global_v4_u32(
+                        combined_base + byte_offset,
+                        combined_words[0],
+                        combined_words[1],
+                        combined_words[2],
+                        combined_words[3],
+                    )
             for element in cutlass.range_constexpr(self._PACK_ELEMENTS):
                 value = rounded[item, element]
                 square_sum += value * value
@@ -1104,6 +1120,29 @@ def combine(
     )
 
 
+def _stream_combine_norm_residual(
+    tokens: int,
+    streams: int,
+    hidden_size: int,
+    l2_cache_bytes: int,
+) -> bool:
+    """Use streaming L2 hints on the residual state/combined buffer once the
+    residual exceeds half of L2 so normalized output stays L2-warm for down/gate."""
+    return (
+        l2_cache_bytes > 0
+        and int(tokens) * int(streams) * int(hidden_size) * 2
+        > int(l2_cache_bytes) // 2
+    )
+
+
+def _device_l2_bytes(device: torch.device | int) -> int:
+    try:
+        props = torch.cuda.get_device_properties(device)
+    except (RuntimeError, ValueError):
+        return 0
+    return int(getattr(props, "L2_cache_size", 0) or 0)
+
+
 def combine_norm(
     state: torch.Tensor,
     block_output: torch.Tensor,
@@ -1135,6 +1174,9 @@ def combine_norm(
                 "packed combine_norm reduction_num_warps must be one of (8, 10, 16), "
                 f"got {warps}"
             )
+    stream_residual = packed and _stream_combine_norm_residual(
+        tokens, streams, hidden_size, _device_l2_bytes(state.device)
+    )
     key = (
         "combine_norm_packed" if packed else "combine_norm",
         int(streams),
@@ -1142,6 +1184,7 @@ def combine_norm(
         str(weight.dtype),
         bool(zero_centered),
         warps,
+        *(("stream_residual",) if stream_residual else ()),
     )
     _run(
         key,
@@ -1152,6 +1195,7 @@ def combine_norm(
                 zero_centered,
                 weight.dtype == torch.float32,
                 threads=warps * 32,
+                stream_residual=stream_residual,
             )
             if packed
             else _CombineNorm(

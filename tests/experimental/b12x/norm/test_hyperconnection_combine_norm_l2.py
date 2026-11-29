@@ -558,3 +558,17 @@ def test_cuda_combine_norm_warp_microbenchmark(tokens: int) -> None:
     )
     print(f"[combine_norm M={tokens} S={streams} H={hidden_size}] {summary}")
     assert all(us > 0.0 for us, _ in results.values())
+
+
+def test_combine_norm_stream_residual_l2_threshold() -> None:
+    l2_24m = 24 * 1024 * 1024
+    # 4 streams x 2560 BF16 = 20 KiB/token -> half-L2 is 12 MiB (~614 tokens).
+    assert not _cute._stream_combine_norm_residual(1, 4, 2560, l2_24m)
+    assert not _cute._stream_combine_norm_residual(512, 4, 2560, l2_24m)
+    assert _cute._stream_combine_norm_residual(1024, 4, 2560, l2_24m)
+    assert _cute._stream_combine_norm_residual(16384, 4, 2560, l2_24m)
+    assert not _cute._stream_combine_norm_residual(16384, 4, 2560, 0)
+    k_stream = _cute._PackedCombineNorm(
+        4, 2560, zero_centered=False, fp32_weight=True, threads=320, stream_residual=True
+    )
+    assert k_stream.stream_residual is True
