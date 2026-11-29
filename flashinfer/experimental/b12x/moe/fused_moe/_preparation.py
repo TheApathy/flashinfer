@@ -790,6 +790,7 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
         )
         a4_prefill = None
         from b12x.moe._shared.kernels.w4a16.prefill_a4 import (
+            a4_fused_sum_slice_tiles,
             a4_prefill_supported,
             compile_w4a16_a4_prefill,
         )
@@ -810,9 +811,10 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
             )
         ):
             l2_cache_bytes = int(getattr(props, "L2_cache_size", 0) or 0)
-            a4_fused_sum_fits_l2 = (
-                l2_cache_bytes > 0
-                and int(tokens) * int(core.k) * 4 <= l2_cache_bytes // 2
+            a4_fused_sum_slice = (
+                a4_fused_sum_slice_tiles(tokens, core.k, l2_cache_bytes)
+                if core.prefill_fused_sum_fp32 and not caps.deterministic_output
+                else None
             )
             a4_args = dict(
                 tokens=tokens,
@@ -827,11 +829,8 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
                 warps=caps.w4a16_a4_prefill_warps,
                 swiglu_limit=core.swiglu_limit,
                 swiglu_clamp_after_silu=core.swiglu_clamp_after_silu,
-                fused_sum=bool(
-                    core.prefill_fused_sum_fp32
-                    and not caps.deterministic_output
-                    and a4_fused_sum_fits_l2
-                ),
+                fused_sum=a4_fused_sum_slice is not None,
+                fused_sum_slice_tiles=a4_fused_sum_slice,
             )
             a4_prefill = compile_w4a16_a4_prefill(
                 **a4_args,
