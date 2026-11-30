@@ -292,8 +292,13 @@ def _default_config(query, device):
                     split_k=1,
                 )
             return BlockscaledConfig(mode="quantized")
+    fuse_swiglu = (
+        query.source_activation == "swiglu_bf16"
+        and query.num_tokens >= 128
+        and query.recipe in ("nvfp4", "mxfp4")
+    )
     if query.activation_mode == "quantized" or query.recipe == "mxfp4":
-        return BlockscaledConfig(mode="quantized")
+        return BlockscaledConfig(mode="quantized", fuse_swiglu=fuse_swiglu)
     if mxfp8_a16_tc_gemv_eligible(query, device) and (
         not query.source_contiguous or query.num_tokens <= 28
     ):
@@ -304,7 +309,7 @@ def _default_config(query, device):
         return _a16_default_config(query, device)
     if query.activation_mode == "a16" or query.recipe in BLOCK_CODECS:
         return _a16_default_config(query, device)
-    return BlockscaledConfig(mode="quantized")
+    return BlockscaledConfig(mode="quantized", fuse_swiglu=fuse_swiglu)
 
 
 def _a16_default_config(query, device):
