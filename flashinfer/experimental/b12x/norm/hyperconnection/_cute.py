@@ -9,13 +9,14 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass import BFloat16, Boolean, Float32, Int32, Int64, Uint32
+from cutlass import BFloat16, Boolean, Float32, Float8E4M3FN, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as compile_cute
 from b12x._lib.compiler import run_compiled
+from b12x._lib.intrinsics.conversion import cvt_f32x4_to_e4m3x4
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled, pack_f32x2_to_bfloat2
 from b12x._lib.intrinsics.reduction import block_reduce, warp_reduce
 from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
@@ -24,6 +25,8 @@ from b12x._lib.intrinsics.memory import (
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
     st_global_cs_v4_u32,
+    st_global_f32,
+    st_global_v2_u32,
     st_global_v4_u32,
     u32_as_f32,
 )
@@ -41,6 +44,7 @@ register_program_cache(_CACHE, mirrors=(_WARMED,), lock=_LOCK)
 _POINTER_DTYPES = {
     torch.bfloat16: BFloat16,
     torch.float32: Float32,
+    torch.float8_e4m3fn: Float8E4M3FN,
     torch.bool: Boolean,
 }
 
@@ -929,6 +933,204 @@ class _PackedCombineNorm:
                 )
 
 
+class _PackedCombineNormFP8:
+    """Fused residual combine + per-stream RMSNorm + per-token dynamic FP8 E4M3 quant."""
+
+    _PACK_ELEMENTS = 8
+
+    def __init__(
+        self,
+        streams: int,
+        hidden_size: int,
+        zero_centered: bool = False,
+        fp32_weight: bool = True,
+        threads: int = 320,
+    ) -> None:
+        self._THREADS = int(threads)
+        self._WARPS = self._THREADS // 32
+        self.streams = int(streams)
+        self.hidden_size = int(hidden_size)
+        self.zero_centered = bool(zero_centered)
+        self.fp32_weight = bool(fp32_weight)
+        self.packs = self.hidden_size // self._PACK_ELEMENTS
+        if self.packs != self._THREADS:
+            raise ValueError(
+                "_PackedCombineNormFP8 requires hidden_size == threads * 8"
+            )
+
+    @cute.jit
+    def __call__(
+        self,
+        state: cute.Pointer,
+        block_output: cute.Pointer,
+        logits: cute.Pointer,
+        weight: cute.Pointer,
+        combined: cute.Pointer,
+        normalized_fp8: cute.Pointer,
+        norm_scale: cute.Pointer,
+        eps: Float32,
+        tokens: Int32,
+        logit_stride: Int64,
+        stream: cuda.CUstream,
+    ) -> None:
+        self.kernel(
+            state,
+            block_output,
+            logits,
+            weight,
+            combined,
+            normalized_fp8,
+            norm_scale,
+            eps,
+            logit_stride,
+        ).launch(
+            grid=(tokens, 1, 1),
+            block=(self._THREADS, 1, 1),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        state: cute.Pointer,
+        block_output: cute.Pointer,
+        logits: cute.Pointer,
+        weight: cute.Pointer,
+        combined: cute.Pointer,
+        normalized_fp8: cute.Pointer,
+        norm_scale: cute.Pointer,
+        eps: Float32,
+        logit_stride: Int64,
+    ) -> None:
+        tok, _, _ = cute.arch.block_idx()
+        tid, _, _ = cute.arch.thread_idx()
+        tok_i = Int64(tok)
+        tid_i = Int32(tid)
+        lane = tid_i & Int32(31)
+        allocator = cutlass.utils.SmemAllocator()
+        reduction = allocator.allocate_tensor(
+            element_type=Float32,
+            layout=cute.make_layout((1, self._WARPS)),
+            byte_alignment=16,
+        )
+
+        byte_off = tid_i.to(Int64) * Int64(16)
+        out_base = Int64(block_output.toint()) + tok_i * Int64(self.hidden_size * 2)
+        out_words = ld_global_nc_v4_u32(out_base + byte_off)
+        out_f = cute.make_rmem_tensor((8,), Float32)
+        for word in cutlass.range_constexpr(4):
+            lo, hi = bfloat2_to_float2_scaled(out_words[word], Float32(1.0))
+            out_f[word * 2] = lo
+            out_f[word * 2 + 1] = hi
+
+        norm_vals = cute.make_rmem_tensor((self.streams, 8), Float32)
+        row_max = Float32(0.0)
+        tok_state_bytes = tok_i * Int64(self.streams * self.hidden_size * 2)
+
+        for s in cutlass.range_constexpr(self.streams):
+            scale = Float32(0.0)
+            if lane == Int32(0):
+                scale = Float32(2.0) * _sigmoid(
+                    Float32(logits[tok_i * logit_stride + Int64(s)])
+                    / Float32(self.streams)
+                )
+            scale = Float32(cute.arch.shuffle_sync(scale, Int32(0)))
+
+            stream_bytes = tok_state_bytes + Int64(s * self.hidden_size * 2)
+            st_words = ld_global_cs_v4_u32(
+                Int64(state.toint()) + stream_bytes + byte_off
+            )
+            comb_words = cute.make_rmem_tensor((4,), Uint32)
+            rounded = cute.make_rmem_tensor((8,), Float32)
+            sq = Float32(0.0)
+            for word in cutlass.range_constexpr(4):
+                slo, shi = bfloat2_to_float2_scaled(st_words[word], Float32(1.0))
+                cw = pack_f32x2_to_bfloat2(
+                    slo + scale * out_f[word * 2],
+                    shi + scale * out_f[word * 2 + 1],
+                )
+                comb_words[word] = cw
+                vlo, vhi = bfloat2_to_float2_scaled(cw, Float32(1.0))
+                rounded[word * 2] = vlo
+                rounded[word * 2 + 1] = vhi
+                sq += vlo * vlo + vhi * vhi
+            st_global_cs_v4_u32(
+                Int64(combined.toint()) + stream_bytes + byte_off,
+                comb_words[0],
+                comb_words[1],
+                comb_words[2],
+                comb_words[3],
+            )
+            total_sq = _block_sum(sq, reduction)
+            inv_rms = cute.math.rsqrt(
+                total_sq / Float32(self.hidden_size) + eps, fastmath=True
+            )
+
+            gains = cute.make_rmem_tensor((8,), Float32)
+            if cutlass.const_expr(self.fp32_weight):
+                w_base = (
+                    Int64(weight.toint())
+                    + Int64(s * self.hidden_size * 4)
+                    + byte_off * Int64(2)
+                )
+                g0 = ld_global_nc_v4_u32(w_base)
+                g1 = ld_global_nc_v4_u32(w_base + Int64(16))
+                for idx in cutlass.range_constexpr(4):
+                    gains[idx] = u32_as_f32(g0[idx])
+                    gains[idx + 4] = u32_as_f32(g1[idx])
+            else:
+                w_base = (
+                    Int64(weight.toint())
+                    + Int64(s * self.hidden_size * 2)
+                    + byte_off
+                )
+                w_words = ld_global_nc_v4_u32(w_base)
+                for word in cutlass.range_constexpr(4):
+                    glo, ghi = bfloat2_to_float2_scaled(w_words[word], Float32(1.0))
+                    gains[word * 2] = glo
+                    gains[word * 2 + 1] = ghi
+
+            for idx in cutlass.range_constexpr(8):
+                g_val = gains[idx]
+                if cutlass.const_expr(self.zero_centered):
+                    g_val += Float32(1.0)
+                v = rounded[idx] * inv_rms * g_val
+                norm_vals[s, idx] = v
+                row_max = fmax_f32(row_max, fabs_f32(v))
+
+        row_max = block_reduce(
+            warp_reduce(row_max, fmax_f32), fmax_f32, reduction, Float32(0.0)
+        )
+        r_scale = fmax_f32(row_max, Float32(1e-6)) * Float32(1.0 / 448.0)
+        inv_scale = Float32(1.0) / r_scale
+        if tid_i == Int32(0):
+            st_global_f32(Int64(norm_scale.toint()) + tok_i * Int64(4), r_scale)
+
+        fp8_byte_off = tid_i.to(Int64) * Int64(8)
+        tok_fp8_bytes = tok_i * Int64(self.streams * self.hidden_size)
+        for s in cutlass.range_constexpr(self.streams):
+            q0 = cvt_f32x4_to_e4m3x4(
+                norm_vals[s, 0] * inv_scale,
+                norm_vals[s, 1] * inv_scale,
+                norm_vals[s, 2] * inv_scale,
+                norm_vals[s, 3] * inv_scale,
+            )
+            q1 = cvt_f32x4_to_e4m3x4(
+                norm_vals[s, 4] * inv_scale,
+                norm_vals[s, 5] * inv_scale,
+                norm_vals[s, 6] * inv_scale,
+                norm_vals[s, 7] * inv_scale,
+            )
+            st_global_v2_u32(
+                Int64(normalized_fp8.toint())
+                + tok_fp8_bytes
+                + Int64(s * self.hidden_size)
+                + fp8_byte_off,
+                q0,
+                q1,
+            )
+
+
 def _pointer(tensor: torch.Tensor) -> cute.Pointer:
     return make_ptr(
         _POINTER_DTYPES[tensor.dtype],
@@ -1209,6 +1411,54 @@ def combine_norm(
     )
 
 
+def combine_norm_fp8(
+    state: torch.Tensor,
+    block_output: torch.Tensor,
+    logits: torch.Tensor,
+    weight: torch.Tensor,
+    combined: torch.Tensor,
+    normalized_fp8: torch.Tensor,
+    norm_scale: torch.Tensor,
+    *,
+    eps: float,
+    streams: int,
+    hidden_size: int,
+    zero_centered: bool = False,
+) -> None:
+    tokens = int(state.shape[0])
+    threads = int(hidden_size) // _PackedCombineNormFP8._PACK_ELEMENTS
+    key = (
+        "combine_norm_packed_fp8",
+        int(streams),
+        int(hidden_size),
+        str(weight.dtype),
+        bool(zero_centered),
+        threads,
+    )
+    _run(
+        key,
+        _PackedCombineNormFP8(
+            streams,
+            hidden_size,
+            zero_centered=zero_centered,
+            fp32_weight=weight.dtype == torch.float32,
+            threads=threads,
+        ),
+        (
+            state,
+            block_output,
+            logits,
+            weight,
+            combined,
+            normalized_fp8,
+            norm_scale,
+        ),
+        eps=eps,
+        runtime_ints=(tokens,),
+        runtime_int64s=(int(logits.stride(0)),),
+    )
+
+
 def engram_mix(
     state: torch.Tensor,
     projected_kv: torch.Tensor,
@@ -1278,6 +1528,7 @@ __all__ = [
     "clear_caches",
     "combine",
     "combine_norm",
+    "combine_norm_fp8",
     "engram_mix",
     "gate_mean",
     "grouped_rmsnorm",

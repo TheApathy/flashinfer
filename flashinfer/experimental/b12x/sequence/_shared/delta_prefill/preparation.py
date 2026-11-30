@@ -172,6 +172,7 @@ class _PrefillState:
     parameter_dtypes: tuple
     parallel: bool
     fp32_recurrent: bool
+    triton_chunk: bool = False
 
     def _check(self, binding):
         if binding._state is not self.layout:
@@ -212,6 +213,10 @@ class _PrefillState:
         windows = self.layout.launched_windows(max_live_tokens, max_live_seqs)
         if self.fp32_recurrent:
             self.programs[0](binding, scale, eps)
+        elif self.triton_chunk:
+            from ...gdn_prefill._triton_chunk import run_triton_chunk
+
+            run_triton_chunk(binding, scale=scale, eps=eps)
         elif self.parallel:
             from ...gdn_prefill._parallel import run
 
@@ -238,7 +243,19 @@ def make_plan(caps, impl, tuning, *, invocation, override):
     query = impl._query(caps, invocation)
     component = caps.op_name
 
+    def _use_triton_chunk(device) -> bool:
+        if not caps.is_gdn:
+            return False
+        from b12x._lib.compile_plan import compile_only_launches_enabled
+        from ...gdn_prefill._triton_chunk import supports_triton_chunk
+
+        if compile_only_launches_enabled():
+            return False
+        return supports_triton_chunk(caps, device, override=override)
+
     def compile_jobs(config, device):
+        if _use_triton_chunk(device):
+            return ()
         return (
             CompileJob.create(
                 "b12x.sequence._shared.delta_prefill.preparation:compile_prefill",
@@ -259,20 +276,41 @@ def make_plan(caps, impl, tuning, *, invocation, override):
 
     def materialize(selection, device):
         native_layout = impl._materialize_layout(caps, selection.config)
-        programs = compile_prefill(
-            component,
-            replace(query, autotune_effort="default").to_dict(),
-            tuning.TUNING.encode_config(selection.config),
-            device.ordinal,
+        parameter_dtypes = tuple(
+            getattr(torch, value)
+            for value in (
+                query.a_log_dtype,
+                query.dt_bias_dtype,
+                query.state_indices_dtype,
+            )
         )
         parallel = getattr(native_layout, "parallel", None) is not None
         fp32_recurrent = caps.is_gdn and caps.intermediate_dtype == torch.float32
-        resources = None
-        if not parallel and not fp32_recurrent:
-            from ._cute_kernels import _side_resources
+        triton_chunk = not parallel and not fp32_recurrent and _use_triton_chunk(device)
+        if triton_chunk:
+            from ...gdn_prefill._triton_chunk import warmup_triton_chunk
 
-            with torch.cuda.device(caps.device):
-                resources = _side_resources(caps.device, native_layout.max_windows)
+            programs = warmup_triton_chunk(
+                caps,
+                a_log_dtype=parameter_dtypes[0],
+                dt_bias_dtype=parameter_dtypes[1],
+                state_indices_dtype=parameter_dtypes[2],
+                ordinal=device.ordinal,
+            )
+            resources = None
+        else:
+            programs = compile_prefill(
+                component,
+                replace(query, autotune_effort="default").to_dict(),
+                tuning.TUNING.encode_config(selection.config),
+                device.ordinal,
+            )
+            resources = None
+            if not parallel and not fp32_recurrent:
+                from ._cute_kernels import _side_resources
+
+                with torch.cuda.device(caps.device):
+                    resources = _side_resources(caps.device, native_layout.max_windows)
         return _PrefillState(
             query,
             native_layout,
@@ -280,16 +318,10 @@ def make_plan(caps, impl, tuning, *, invocation, override):
             resources,
             impl,
             tuning.TUNING.component_id,
-            tuple(
-                getattr(torch, value)
-                for value in (
-                    query.a_log_dtype,
-                    query.dt_bias_dtype,
-                    query.state_indices_dtype,
-                )
-            ),
+            parameter_dtypes,
             parallel,
             fp32_recurrent,
+            triton_chunk=triton_chunk,
         )
 
     return Plan(

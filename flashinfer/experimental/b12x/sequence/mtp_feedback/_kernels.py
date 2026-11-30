@@ -219,20 +219,30 @@ def _launch_mtp_feedback(
         layout.norm_block_s,
         layout.norm_block_h,
     )
-    _qwen_cute_projections(
-        token_normalized,
-        state_normalized,
-        embedding_fc_weight,
-        hidden_fc_weight,
-        token_path,
-        output,
-        projections=programs["projections"],
-        tokens=tokens,
-        token_rows=layout.token_projection_rows,
-        state_rows=layout.state_projection_rows,
-        streams=s,
-        hidden_size=h,
-    )
+    if tokens >= 128:
+        with torch.cuda.device(token_normalized.device):
+            torch.mm(token_normalized, embedding_fc_weight.t(), out=token_path)
+            torch.mm(
+                state_normalized.reshape(tokens * s, h),
+                hidden_fc_weight.t(),
+                out=output.reshape(tokens * s, h),
+            )
+            output.add_(token_path[:, None, :])
+    else:
+        _qwen_cute_projections(
+            token_normalized,
+            state_normalized,
+            embedding_fc_weight,
+            hidden_fc_weight,
+            token_path,
+            output,
+            projections=programs["projections"],
+            tokens=tokens,
+            token_rows=layout.token_projection_rows,
+            state_rows=layout.state_projection_rows,
+            streams=s,
+            hidden_size=h,
+        )
 
 
 @torch.library.custom_op(

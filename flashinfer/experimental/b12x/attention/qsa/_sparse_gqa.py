@@ -12,6 +12,8 @@ from __future__ import annotations
 import math
 
 import torch
+import triton
+import triton.language as tl
 
 from b12x._lib.compile_plan import (
     compile_only_launches_enabled,
@@ -25,6 +27,266 @@ from ._sparse_gqa_cute_config import (
     is_candidate as _cute_is_candidate,
     is_qwen_geometry as _is_qwen_geometry,
 )
+
+
+_FP8_TRITON_DIRECT_MIN_ROWS = 512
+
+
+@triton.jit
+def _qsa_fp8_direct_triton_kernel(
+    Q,
+    K,
+    V,
+    K_descale,
+    V_descale,
+    BlockTable,
+    ReqIds,
+    SelPos,
+    QueryPos,
+    Out,
+    Gate,
+    softmax_scale,
+    num_cache_pages,
+    table_batch,
+    table_width,
+    STRIDE_Q_ROW,
+    STRIDE_Q_H: tl.constexpr,
+    STRIDE_K_P,
+    STRIDE_K_T,
+    STRIDE_K_H,
+    STRIDE_V_P,
+    STRIDE_V_T,
+    STRIDE_V_H,
+    STRIDE_BT_B,
+    STRIDE_OUT_ROW,
+    STRIDE_OUT_H: tl.constexpr,
+    STRIDE_GATE_ROW,
+    SHARED_KV_STRIDES: tl.constexpr,
+    HAS_DESCALE: tl.constexpr,
+    HAS_GATE: tl.constexpr,
+    SEL_GROUPS: tl.constexpr,
+    PAGE_SHIFT: tl.constexpr,
+    PAGE_MASK: tl.constexpr,
+    HEADS_PER_KV: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    SEL_WIDTH: tl.constexpr,
+    TILE_N: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    kv_h = tl.program_id(1).to(tl.int64)
+    req = tl.load(ReqIds + row).to(tl.int64)
+    offs_m = tl.arange(0, 16)
+    offs_d = tl.arange(0, HEAD_DIM)
+    m_mask = offs_m < HEADS_PER_KV
+    if (req < 0) | (req >= table_batch):
+        o_ptrs = (
+            Out
+            + row * STRIDE_OUT_ROW
+            + (kv_h * HEADS_PER_KV + offs_m)[:, None] * STRIDE_OUT_H
+            + offs_d[None, :]
+        )
+        tl.store(
+            o_ptrs,
+            tl.zeros((16, HEAD_DIM), dtype=tl.bfloat16),
+            mask=m_mask[:, None],
+        )
+        return
+
+    k_scale = tl.load(K_descale) if HAS_DESCALE else 1.0
+    v_scale = tl.load(V_descale) if HAS_DESCALE else 1.0
+    offs_n = tl.arange(0, TILE_N)
+
+    q_ptrs = (
+        Q
+        + row * STRIDE_Q_ROW
+        + (kv_h * HEADS_PER_KV + offs_m)[:, None] * STRIDE_Q_H
+        + offs_d[None, :]
+    )
+    q_bf16 = tl.load(q_ptrs, mask=m_mask[:, None], other=0.0)
+    q_f32 = q_bf16.to(tl.float32)
+    q_max = tl.max(tl.abs(q_f32), axis=1)
+    q_scale = tl.maximum(q_max, 1e-6) * (1.0 / 256.0)
+    q_fp8 = (q_f32 / q_scale[:, None]).to(tl.float8e4nv)
+    qk_scale = q_scale * (softmax_scale * k_scale * 1.4426950408889634)
+
+    m_i = tl.full((16,), -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros((16,), dtype=tl.float32)
+    acc = tl.zeros((16, HEAD_DIM), dtype=tl.float32)
+
+    sel_row_idx = row * SEL_GROUPS + (kv_h if SEL_GROUPS > 1 else 0)
+    sel_row = SelPos + sel_row_idx * SEL_WIDTH
+    bt_row = BlockTable + req * STRIDE_BT_B
+    q_pos = tl.load(QueryPos + row).to(tl.int64)
+    k_h_off = kv_h * STRIDE_K_H
+    v_h_off = kv_h * STRIDE_V_H
+    for t in range(0, SEL_WIDTH, TILE_N):
+        pos = tl.load(
+            sel_row + t + offs_n,
+            mask=(t + offs_n) < SEL_WIDTH,
+            other=-1,
+        ).to(tl.int64)
+        valid = (pos >= 0) & (pos <= q_pos)
+        if tl.sum(valid.to(tl.int32)) > 0:
+            safe_pos = tl.where(valid, pos, 0)
+            page_idx = safe_pos >> PAGE_SHIFT
+            tok_in_page = safe_pos & PAGE_MASK
+            in_table = valid & (page_idx < table_width)
+            safe_page_idx = tl.where(in_table, page_idx, 0)
+            phys_page = tl.load(
+                bt_row + safe_page_idx, mask=in_table, other=-1
+            ).to(tl.int64)
+            valid = in_table & (phys_page >= 0) & (phys_page < num_cache_pages)
+            safe_phys = tl.where(valid, phys_page, 0)
+            safe_tok = tl.where(valid, tok_in_page, 0)
+            k_base = safe_phys * STRIDE_K_P + safe_tok * STRIDE_K_T + k_h_off
+            k = tl.load(
+                K + k_base[:, None] + offs_d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+            s = tl.dot(q_fp8, tl.trans(k), out_dtype=tl.float32) * qk_scale[:, None]
+            s = tl.where(valid[None, :], s, -float("inf"))
+            m_ij = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.math.exp2(tl.where(m_i == -float("inf"), -1e30, m_i - m_ij))
+            p = tl.math.exp2(s - m_ij[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None]
+            if SHARED_KV_STRIDES:
+                v_base = k_base
+            else:
+                v_base = safe_phys * STRIDE_V_P + safe_tok * STRIDE_V_T + v_h_off
+            v = tl.load(
+                V + v_base[:, None] + offs_d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+            p_fp8 = (p * 256.0).to(tl.float8e4nv)
+            acc = tl.dot(p_fp8, v, acc, out_dtype=tl.float32)
+            m_i = m_ij
+
+    inv_l = tl.where(l_i > 0.0, (v_scale * (1.0 / 256.0)) / l_i, 0.0)
+    out = (acc * inv_l[:, None]).to(tl.bfloat16)
+    if HAS_GATE:
+        g_ptrs = Gate + row * STRIDE_GATE_ROW + (kv_h * HEADS_PER_KV + offs_m)
+        g_logit = tl.load(g_ptrs, mask=m_mask, other=0.0).to(tl.float32)
+        g_scale = tl.sigmoid(g_logit).to(tl.bfloat16)
+        out = (out.to(tl.float32) * g_scale[:, None].to(tl.float32)).to(tl.bfloat16)
+    o_ptrs = (
+        Out
+        + row * STRIDE_OUT_ROW
+        + (kv_h * HEADS_PER_KV + offs_m)[:, None] * STRIDE_OUT_H
+        + offs_d[None, :]
+    )
+    tl.store(o_ptrs, out, mask=m_mask[:, None])
+
+
+def _can_use_fp8_triton_direct(
+    *,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    selected_positions: torch.Tensor,
+    output_lse: torch.Tensor | None,
+    rows: int,
+) -> bool:
+    if (
+        output_lse is not None
+        or rows < _FP8_TRITON_DIRECT_MIN_ROWS
+        or query.dtype != torch.bfloat16
+        or key_cache.dtype != torch.float8_e4m3fn
+        or value_cache.dtype != torch.float8_e4m3fn
+        or int(query.shape[2]) != 256
+        or not query.is_cuda
+    ):
+        return False
+    q_heads = int(query.shape[1])
+    kv_heads = int(key_cache.shape[2])
+    if q_heads <= 0 or kv_heads <= 0 or q_heads % kv_heads != 0:
+        return False
+    if q_heads // kv_heads > 16:
+        return False
+    page_size = int(key_cache.shape[1])
+    if page_size <= 0 or (page_size & (page_size - 1)) != 0:
+        return False
+    if selected_positions.ndim not in (2, 3):
+        return False
+    if selected_positions.ndim == 3 and int(selected_positions.shape[1]) not in (1, kv_heads):
+        return False
+    return torch.cuda.get_device_capability(query.device) in ((12, 0), (12, 1))
+
+
+def _launch_fp8_triton_direct(
+    *,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    k_descale: torch.Tensor | None,
+    v_descale: torch.Tensor | None,
+    block_table: torch.Tensor,
+    request_ids: torch.Tensor,
+    selected_positions: torch.Tensor,
+    query_positions: torch.Tensor,
+    output: torch.Tensor,
+    output_gate: torch.Tensor | None,
+    softmax_scale: float,
+    rows: int,
+) -> None:
+    kv_heads = int(key_cache.shape[2])
+    heads_per_kv = int(query.shape[1]) // kv_heads
+    page_size = int(key_cache.shape[1])
+    page_shift = page_size.bit_length() - 1
+    page_mask = page_size - 1
+    sel_width = int(selected_positions.shape[-1])
+    sel_groups = int(selected_positions.shape[1]) if selected_positions.ndim == 3 else 1
+    shared_kv = tuple(key_cache.stride()) == tuple(value_cache.stride())
+    has_descale = k_descale is not None and v_descale is not None
+    has_gate = output_gate is not None
+    gate_tensor = output_gate if has_gate else query
+    gate_stride = int(output_gate.stride(0)) if has_gate else 0
+    k_desc = k_descale if has_descale else query
+    v_desc = v_descale if has_descale else query
+    with torch.cuda.device(query.device):
+        _qsa_fp8_direct_triton_kernel[(rows, kv_heads)](
+            query,
+            key_cache,
+            value_cache,
+            k_desc,
+            v_desc,
+            block_table,
+            request_ids,
+            selected_positions,
+            query_positions,
+            output,
+            gate_tensor,
+            float(softmax_scale),
+            int(key_cache.shape[0]),
+            int(block_table.shape[0]),
+            int(block_table.shape[1]),
+            int(query.stride(0)),
+            int(query.stride(1)),
+            int(key_cache.stride(0)),
+            int(key_cache.stride(1)),
+            int(key_cache.stride(2)),
+            int(value_cache.stride(0)),
+            int(value_cache.stride(1)),
+            int(value_cache.stride(2)),
+            int(block_table.stride(0)),
+            int(output.stride(0)),
+            int(output.stride(1)),
+            gate_stride,
+            SHARED_KV_STRIDES=shared_kv,
+            HAS_DESCALE=has_descale,
+            HAS_GATE=has_gate,
+            SEL_GROUPS=sel_groups,
+            PAGE_SHIFT=page_shift,
+            PAGE_MASK=page_mask,
+            HEADS_PER_KV=heads_per_kv,
+            HEAD_DIM=256,
+            SEL_WIDTH=sel_width,
+            TILE_N=64,
+            num_warps=2,
+            num_stages=3,
+        )
 
 
 def _require_unit_inner_stride(tensor: torch.Tensor, name: str) -> None:
@@ -364,6 +626,31 @@ def launch_sparse_paged_gqa(
             f"block_n={int(block_n)}, splits={int(splits)}"
         )
     if _prepared is not None:
+        direct = rows > split_row_limit(int(key_cache.shape[2]))
+        if direct and _can_use_fp8_triton_direct(
+            query=query,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            selected_positions=selected_positions,
+            output_lse=output_lse,
+            rows=rows,
+        ):
+            _launch_fp8_triton_direct(
+                query=query,
+                key_cache=key_cache,
+                value_cache=value_cache,
+                k_descale=k_descale,
+                v_descale=v_descale,
+                block_table=block_table,
+                request_ids=request_ids,
+                selected_positions=selected_positions,
+                query_positions=query_positions,
+                output=output,
+                output_gate=output_gate,
+                softmax_scale=softmax_scale,
+                rows=rows,
+            )
+            return output[:rows]
         from ..paged._selected_forward import (
             BFloat16,
             Float8E4M3FN,
@@ -376,7 +663,6 @@ def launch_sparse_paged_gqa(
             run_compiled,
         )
 
-        direct = rows > split_row_limit(int(key_cache.shape[2]))
         raw = _prepared["direct" if direct else "split"]
         request_id_type = Int32 if request_ids.dtype == torch.int32 else Int64
         kv_type = Float8E4M3FN if key_cache.dtype == torch.float8_e4m3fn else BFloat16
@@ -445,6 +731,30 @@ def launch_sparse_paged_gqa(
             )
         return output[:rows]
     if rows > split_row_limit(int(key_cache.shape[2])):
+        if _can_use_fp8_triton_direct(
+            query=query,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            selected_positions=selected_positions,
+            output_lse=output_lse,
+            rows=rows,
+        ):
+            _launch_fp8_triton_direct(
+                query=query,
+                key_cache=key_cache,
+                value_cache=value_cache,
+                k_descale=k_descale,
+                v_descale=v_descale,
+                block_table=block_table,
+                request_ids=request_ids,
+                selected_positions=selected_positions,
+                query_positions=query_positions,
+                output=output,
+                output_gate=output_gate,
+                softmax_scale=softmax_scale,
+                rows=rows,
+            )
+            return output[:rows]
         from ..paged._selected_forward import launch_selected_paged_gqa_direct
 
         launch_selected_paged_gqa_direct(
