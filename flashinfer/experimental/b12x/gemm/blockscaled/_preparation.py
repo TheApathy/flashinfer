@@ -61,6 +61,10 @@ def _lower_dense_with_hint(query, config, device, expected_m):
         return _configured_lowering(
             inner, DENSE_TUNING.decode_config(config.dense_config), device.identity
         )
+    if expected_m is not None:
+        return _configured_lowering(
+            inner, DENSE_TUNING.default_config(inner, device.identity), device.identity
+        )
     return _default_lowering(inner, device.identity)
 
 

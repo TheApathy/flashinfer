@@ -664,4 +664,13 @@ def test_mxfp8_low_sm_large_prefill_defaults_to_cublas_and_respects_determinism(
     qq = quantized_query(bs_q, expected_m=8192)
     assert qq.alpha_mode == "unit"
     assert DENSE_TUNING.default_config(qq, GB10).backend == "cublas"
+    from b12x.gemm.blockscaled._preparation import _dense_lowering
+    from b12x.gemm.blockscaled._tuning import BlockscaledConfig
+
+    assert (
+        _dense_lowering(
+            bs_q, BlockscaledConfig(mode="quantized"), SimpleNamespace(identity=GB10)
+        ).cublas_mxfp8
+        is True
+    )
 

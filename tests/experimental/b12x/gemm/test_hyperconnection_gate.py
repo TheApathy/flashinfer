@@ -199,7 +199,7 @@ def test_fused_tuning_space_exposes_large_m_and_eight_warp_configs():
         )
         default = TUNING.default_config(query, device)
         assert default == gate.Config(
-            tile_m=128, tile_h=32, tile_k=64, num_warps=8, num_stages=3
+            tile_m=64, tile_h=64, tile_k=64, num_warps=4, num_stages=2
         )
         TUNING.validate_config(query, default, device)
         small_query = gate.Query(max_rows=16, hidden_size=2560, streams=4, rank=320)

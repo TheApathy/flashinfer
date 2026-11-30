@@ -10,6 +10,8 @@ state. Every page-scaled cache offset is widened to Int64 before multiplication.
 from __future__ import annotations
 
 from collections.abc import Callable
+import math
+import operator
 from threading import RLock
 
 import cuda.bindings.driver as cuda
@@ -36,6 +38,7 @@ from b12x.attention._shared.contiguous.forward import (
     warp_mma_gemm,
 )
 from b12x.attention._shared.contiguous.softmax import Softmax
+from b12x.attention._shared.cute import ops as cute_ops
 from b12x.attention._shared.cute.ops import fmax
 from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
@@ -229,8 +232,18 @@ class _SelectedPositionPagedForwardKernel:
         self.pv_warps = self.qk_warps * 4
         self.tile_m = self.qk_warps * 16
         self.threads = self.pv_warps * 32
+        self.parallel_qk = (self.qk_warps == 1) and (self.tile_n >= 32)
+        self.page_is_pow2 = (self.page_size & (self.page_size - 1)) == 0
+        self.page_shift = self.page_size.bit_length() - 1
+        self.page_mask = self.page_size - 1
 
     def _tiled_mma_qk(self) -> cute.TiledMma:
+        if self.parallel_qk:
+            return cute.make_tiled_mma(
+                warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)),
+                (1, 4, 1),
+                permutation_mnk=(self.tile_m, self.tile_n, 16),
+            )
         return cute.make_tiled_mma(
             warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)),
             (self.qk_warps, 1, 1),
@@ -245,14 +258,12 @@ class _SelectedPositionPagedForwardKernel:
         )
 
     @cute.jit
-    def _load_fp8_vector_to_bf16_shared(
+    def _load_fp8_raw_v4(
         self,
         source: cute.Pointer,
         source_base: Int64,
-        destination: cute.Tensor,
-        token: Int32,
         dimension_base: Int32,
-    ) -> None:
+    ) -> tuple[Uint32, Uint32, Uint32, Uint32]:
         x0 = Uint32(0)
         x1 = Uint32(0)
         x2 = Uint32(0)
@@ -265,6 +276,19 @@ class _SelectedPositionPagedForwardKernel:
                     source, source_base + dimension_base.to(Int64)
                 )
             x0, x1, x2, x3 = ld_global_nc_v4_u32(address)
+        return x0, x1, x2, x3
+
+    @cute.jit
+    def _store_fp8_raw_to_bf16_shared(
+        self,
+        x0: Uint32,
+        x1: Uint32,
+        x2: Uint32,
+        x3: Uint32,
+        destination: cute.Tensor,
+        token: Int32,
+        dimension_base: Int32,
+    ) -> None:
         y00, y01 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x0)
         y10, y11 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x1)
         y20, y21 = fp8x4_e4m3_to_bfloat2x2_native_sm120(x2)
@@ -282,6 +306,20 @@ class _SelectedPositionPagedForwardKernel:
         )
         st_shared_v4_u32(destination0, y00, y01, y10, y11)
         st_shared_v4_u32(destination1, y20, y21, y30, y31)
+
+    @cute.jit
+    def _load_fp8_vector_to_bf16_shared(
+        self,
+        source: cute.Pointer,
+        source_base: Int64,
+        destination: cute.Tensor,
+        token: Int32,
+        dimension_base: Int32,
+    ) -> None:
+        x0, x1, x2, x3 = self._load_fp8_raw_v4(source, source_base, dimension_base)
+        self._store_fp8_raw_to_bf16_shared(
+            x0, x1, x2, x3, destination, token, dimension_base
+        )
 
     def _shared_layouts(
         self,
@@ -413,6 +451,9 @@ class _SelectedPositionPagedForwardKernel:
         shared_value: cute.Tensor,
         shared_probability: cute.Tensor,
         shared_row_scale: cute.Tensor,
+        shared_warp_max: cute.Tensor,
+        shared_warp_sum: cute.Tensor,
+        shared_any_valid: cute.Tensor,
         num_cache_pages: Int64,
         table_width: Int64,
         thread: Int32,
@@ -432,6 +473,7 @@ class _SelectedPositionPagedForwardKernel:
         copy_source_value: cute.Tensor,
         accumulator_output: cute.Tensor,
         softmax: Softmax,
+        score_scale: Float32,
         is_first: cutlass.Constexpr,
     ) -> None:
         column = thread
@@ -456,17 +498,19 @@ class _SelectedPositionPagedForwardKernel:
                     valid = valid & (state > Int64(0)) & (state < num_cache_pages)
                     if valid:
                         if logical_position < start:
+                            if const_expr(self.page_is_pow2):
+                                circ_off = logical_position & Int64(self.page_mask)
+                            else:
+                                circ_off = logical_position % Int64(self.page_size)
                             offset = (
                                 state * Int64(self.key_page_stride)
-                                + (logical_position % Int64(self.page_size))
-                                * Int64(self.key_token_stride)
+                                + circ_off * Int64(self.key_token_stride)
                                 + kv_head.to(Int64) * Int64(self.key_head_stride)
                             )
                             key_base = _pointer_as_int64(key_cache, offset)
                             offset = (
                                 state * Int64(self.value_page_stride)
-                                + (logical_position % Int64(self.page_size))
-                                * Int64(self.value_token_stride)
+                                + circ_off * Int64(self.value_token_stride)
                                 + kv_head.to(Int64) * Int64(self.value_head_stride)
                             )
                             value_base = _pointer_as_int64(value_cache, offset)
@@ -496,7 +540,12 @@ class _SelectedPositionPagedForwardKernel:
                 physical_page = Int64(-1)
                 page_offset = Int64(0)
                 if valid:
-                    logical_page = logical_position // Int64(self.page_size)
+                    if const_expr(self.page_is_pow2):
+                        logical_page = logical_position >> Int64(self.page_shift)
+                        page_offset = logical_position & Int64(self.page_mask)
+                    else:
+                        logical_page = logical_position // Int64(self.page_size)
+                        page_offset = logical_position % Int64(self.page_size)
                     valid = logical_page < table_width
                     if valid:
                         table_offset = request_id * table_width + logical_page
@@ -504,7 +553,6 @@ class _SelectedPositionPagedForwardKernel:
                         valid = (physical_page >= Int64(0)) & (
                             physical_page < num_cache_pages
                         )
-                        page_offset = logical_position % Int64(self.page_size)
 
                 key_base = Int64(-1)
                 value_base = Int64(-1)
@@ -525,199 +573,403 @@ class _SelectedPositionPagedForwardKernel:
             key_bases[column] = key_base
             if const_expr(not self.shared_cache_strides):
                 value_bases[column] = value_base
+            if const_expr(not is_first):
+                if key_base >= Int64(0):
+                    shared_any_valid[0] = Int32(1)
         cute.arch.sync_threads()
 
-        if const_expr(not self.kv_is_fp8):
-            vectors_per_row = _HEAD_DIM // 8
-            for vector_iter in cutlass.range_constexpr(
-                self.tile_n * vectors_per_row // self.threads
-            ):
-                linear_vector = thread + Int32(vector_iter * self.threads)
-                token = linear_vector // Int32(vectors_per_row)
-                vector = linear_vector % Int32(vectors_per_row)
-                dimension_base = vector * Int32(8)
-                key_base = Int64(key_bases[token])
-                value_base = key_base
-                if const_expr(not self.shared_cache_strides):
-                    value_base = Int64(value_bases[token])
-                key_valid = (key_base >= Int64(0)) & (
-                    dimension_base < Int32(self.head_dim)
-                )
-                value_valid = (value_base >= Int64(0)) & (
-                    dimension_base < Int32(self.head_dim)
-                )
-                safe_key_base = Int64(cutlass.select_(key_valid, key_base, Int64(0)))
-                safe_value_base = Int64(
-                    cutlass.select_(value_valid, value_base, Int64(0))
-                )
-                key_destination = shared_ptr_to_u32(
-                    shared_key.iterator
-                    + cute.crd2idx(
-                        (token, dimension_base),
-                        shared_key.layout,
+        run_tile = Int32(1)
+        if const_expr(not is_first):
+            run_tile = Int32(shared_any_valid[0])
+
+        if run_tile != Int32(0):
+            overlap_v_fp8 = (
+                self.kv_is_fp8
+                and (not self.circular)
+                and self.parallel_qk
+                and (self.tile_n == 32)
+            )
+            if const_expr(not self.kv_is_fp8):
+                vectors_per_row = _HEAD_DIM // 8
+                for vector_iter in cutlass.range_constexpr(
+                    self.tile_n * vectors_per_row // self.threads
+                ):
+                    linear_vector = thread + Int32(vector_iter * self.threads)
+                    token = linear_vector // Int32(vectors_per_row)
+                    vector = linear_vector % Int32(vectors_per_row)
+                    dimension_base = vector * Int32(8)
+                    key_base = Int64(key_bases[token])
+                    value_base = key_base
+                    if const_expr(not self.shared_cache_strides):
+                        value_base = Int64(value_bases[token])
+                    key_valid = (key_base >= Int64(0)) & (
+                        dimension_base < Int32(self.head_dim)
                     )
-                )
-                value_destination = shared_ptr_to_u32(
-                    shared_value.iterator
-                    + cute.crd2idx(
-                        (token, dimension_base),
-                        shared_value.layout,
+                    value_valid = (value_base >= Int64(0)) & (
+                        dimension_base < Int32(self.head_dim)
                     )
-                )
-                key_address = Int64(0)
-                value_address = Int64(0)
-                if const_expr(self.circular):
-                    key_address = safe_key_base + dimension_base.to(Int64) * Int64(2)
-                    value_address = safe_value_base + dimension_base.to(Int64) * Int64(
-                        2
+                    safe_key_base = Int64(
+                        cutlass.select_(key_valid, key_base, Int64(0))
                     )
-                else:
-                    key_address = _pointer_as_int64(
-                        key_cache, safe_key_base + dimension_base.to(Int64)
+                    safe_value_base = Int64(
+                        cutlass.select_(value_valid, value_base, Int64(0))
                     )
-                    value_address = _pointer_as_int64(
-                        value_cache, safe_value_base + dimension_base.to(Int64)
-                    )
-                _cp_async_load_128b_zfill(
-                    key_destination,
-                    key_address,
-                    cutlass.select_(key_valid, Int32(16), Int32(0)),
-                )
-                _cp_async_load_128b_zfill(
-                    value_destination,
-                    value_address,
-                    cutlass.select_(value_valid, Int32(16), Int32(0)),
-                )
-            cute.arch.cp_async_commit_group()
-            cute.arch.cp_async_wait_group(0)
-        else:
-            vectors_per_row = _HEAD_DIM // 16
-            for vector_iter in cutlass.range_constexpr(
-                self.tile_n * vectors_per_row // self.threads
-            ):
-                linear_vector = thread + Int32(vector_iter * self.threads)
-                token = linear_vector // Int32(vectors_per_row)
-                dimension_base = (linear_vector % Int32(vectors_per_row)) * Int32(16)
-                key_base = Int64(key_bases[token])
-                value_base = key_base
-                if const_expr(not self.shared_cache_strides):
-                    value_base = Int64(value_bases[token])
-                if dimension_base >= Int32(self.head_dim):
-                    key_base = value_base = Int64(-1)
-                candidate = False
-                if const_expr(self.circular):
-                    if key_base >= Int64(0):
-                        position = (
-                            query_position
-                            - Int64(self.selection_width - 1)
-                            + tile.to(Int64) * Int64(self.tile_n)
-                            + token.to(Int64)
+                    key_destination = shared_ptr_to_u32(
+                        shared_key.iterator
+                        + cute.crd2idx(
+                            (token, dimension_base),
+                            shared_key.layout,
                         )
-                        candidate = position >= continuation[2][request_id].to(Int64)
-                if candidate:
-                    # Circular candidates retain BF16 until accepted into FP8 history.
-                    for half in cutlass.range_constexpr(2):
-                        dimension = dimension_base + Int32(half * 8)
-                        key_address = key_base + dimension.to(Int64) * Int64(2)
-                        value_address = value_base + dimension.to(Int64) * Int64(2)
-                        key_words = ld_global_nc_v4_u32(key_address)
-                        value_words = ld_global_nc_v4_u32(value_address)
-                        key_destination = shared_ptr_to_u32(
-                            shared_key.iterator
-                            + cute.crd2idx((token, dimension), shared_key.layout)
+                    )
+                    value_destination = shared_ptr_to_u32(
+                        shared_value.iterator
+                        + cute.crd2idx(
+                            (token, dimension_base),
+                            shared_value.layout,
                         )
-                        value_destination = shared_ptr_to_u32(
-                            shared_value.iterator
-                            + cute.crd2idx((token, dimension), shared_value.layout)
+                    )
+                    key_address = Int64(0)
+                    value_address = Int64(0)
+                    if const_expr(self.circular):
+                        key_address = safe_key_base + dimension_base.to(Int64) * Int64(
+                            2
                         )
-                        st_shared_v4_u32(key_destination, *key_words)
-                        st_shared_v4_u32(value_destination, *value_words)
-                else:
-                    self._load_fp8_vector_to_bf16_shared(
-                        key_cache,
-                        key_base,
+                        value_address = safe_value_base + dimension_base.to(
+                            Int64
+                        ) * Int64(2)
+                    else:
+                        key_address = _pointer_as_int64(
+                            key_cache, safe_key_base + dimension_base.to(Int64)
+                        )
+                        value_address = _pointer_as_int64(
+                            value_cache, safe_value_base + dimension_base.to(Int64)
+                        )
+                    _cp_async_load_128b_zfill(
+                        key_destination,
+                        key_address,
+                        cutlass.select_(key_valid, Int32(16), Int32(0)),
+                    )
+                    _cp_async_load_128b_zfill(
+                        value_destination,
+                        value_address,
+                        cutlass.select_(value_valid, Int32(16), Int32(0)),
+                    )
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
+            elif const_expr(overlap_v_fp8):
+                vectors_per_row = _HEAD_DIM // 16
+                n_iters = self.tile_n * vectors_per_row // self.threads
+                k_raw = cute.make_rmem_tensor((n_iters, 4), Uint32)
+                v_raw = cute.make_rmem_tensor((n_iters, 4), Uint32)
+                for vector_iter in cutlass.range_constexpr(n_iters):
+                    linear_vector = thread + Int32(vector_iter * self.threads)
+                    token = linear_vector // Int32(vectors_per_row)
+                    dimension_base = (linear_vector % Int32(vectors_per_row)) * Int32(
+                        16
+                    )
+                    key_base = Int64(key_bases[token])
+                    if dimension_base >= Int32(self.head_dim):
+                        key_base = Int64(-1)
+                    kx0, kx1, kx2, kx3 = self._load_fp8_raw_v4(
+                        key_cache, key_base, dimension_base
+                    )
+                    k_raw[vector_iter, 0] = kx0
+                    k_raw[vector_iter, 1] = kx1
+                    k_raw[vector_iter, 2] = kx2
+                    k_raw[vector_iter, 3] = kx3
+                for vector_iter in cutlass.range_constexpr(n_iters):
+                    linear_vector = thread + Int32(vector_iter * self.threads)
+                    token = linear_vector // Int32(vectors_per_row)
+                    dimension_base = (linear_vector % Int32(vectors_per_row)) * Int32(
+                        16
+                    )
+                    value_base = (
+                        Int64(key_bases[token])
+                        if const_expr(self.shared_cache_strides)
+                        else Int64(value_bases[token])
+                    )
+                    if dimension_base >= Int32(self.head_dim):
+                        value_base = Int64(-1)
+                    vx0, vx1, vx2, vx3 = self._load_fp8_raw_v4(
+                        value_cache, value_base, dimension_base
+                    )
+                    v_raw[vector_iter, 0] = vx0
+                    v_raw[vector_iter, 1] = vx1
+                    v_raw[vector_iter, 2] = vx2
+                    v_raw[vector_iter, 3] = vx3
+                for vector_iter in cutlass.range_constexpr(n_iters):
+                    linear_vector = thread + Int32(vector_iter * self.threads)
+                    token = linear_vector // Int32(vectors_per_row)
+                    dimension_base = (linear_vector % Int32(vectors_per_row)) * Int32(
+                        16
+                    )
+                    self._store_fp8_raw_to_bf16_shared(
+                        Uint32(k_raw[vector_iter, 0]),
+                        Uint32(k_raw[vector_iter, 1]),
+                        Uint32(k_raw[vector_iter, 2]),
+                        Uint32(k_raw[vector_iter, 3]),
                         shared_key,
                         token,
                         dimension_base,
                     )
-                    self._load_fp8_vector_to_bf16_shared(
-                        value_cache,
-                        value_base,
-                        shared_value,
-                        token,
-                        dimension_base,
+            else:
+                vectors_per_row = _HEAD_DIM // 16
+                for vector_iter in cutlass.range_constexpr(
+                    self.tile_n * vectors_per_row // self.threads
+                ):
+                    linear_vector = thread + Int32(vector_iter * self.threads)
+                    token = linear_vector // Int32(vectors_per_row)
+                    dimension_base = (linear_vector % Int32(vectors_per_row)) * Int32(
+                        16
                     )
-        cute.arch.sync_threads()
+                    key_base = Int64(key_bases[token])
+                    value_base = key_base
+                    if const_expr(not self.shared_cache_strides):
+                        value_base = Int64(value_bases[token])
+                    if dimension_base >= Int32(self.head_dim):
+                        key_base = value_base = Int64(-1)
+                    candidate = False
+                    if const_expr(self.circular):
+                        if key_base >= Int64(0):
+                            position = (
+                                query_position
+                                - Int64(self.selection_width - 1)
+                                + tile.to(Int64) * Int64(self.tile_n)
+                                + token.to(Int64)
+                            )
+                            candidate = position >= continuation[2][request_id].to(
+                                Int64
+                            )
+                    if candidate:
+                        # Circular candidates retain BF16 until accepted into FP8 history.
+                        for half in cutlass.range_constexpr(2):
+                            dimension = dimension_base + Int32(half * 8)
+                            key_address = key_base + dimension.to(Int64) * Int64(2)
+                            value_address = value_base + dimension.to(Int64) * Int64(2)
+                            key_words = ld_global_nc_v4_u32(key_address)
+                            value_words = ld_global_nc_v4_u32(value_address)
+                            key_destination = shared_ptr_to_u32(
+                                shared_key.iterator
+                                + cute.crd2idx((token, dimension), shared_key.layout)
+                            )
+                            value_destination = shared_ptr_to_u32(
+                                shared_value.iterator
+                                + cute.crd2idx((token, dimension), shared_value.layout)
+                            )
+                            st_shared_v4_u32(key_destination, *key_words)
+                            st_shared_v4_u32(value_destination, *value_words)
+                    else:
+                        self._load_fp8_vector_to_bf16_shared(
+                            key_cache,
+                            key_base,
+                            shared_key,
+                            token,
+                            dimension_base,
+                        )
+                        self._load_fp8_vector_to_bf16_shared(
+                            value_cache,
+                            value_base,
+                            shared_value,
+                            token,
+                            dimension_base,
+                        )
+            cute.arch.sync_threads()
 
-        if thread < Int32(self.qk_warps * 32):
-            accumulator_score = cute.make_rmem_tensor(
-                tiled_mma_qk.get_slice(thread).partition_shape_C(
-                    (self.tile_m, self.tile_n)
-                ),
-                Float32,
-            )
-            accumulator_score.fill(0.0)
-            warp_mma_gemm(
-                tiled_mma_qk,
-                accumulator_score,
-                register_query,
-                register_key,
-                copy_source_query,
-                copy_source_key,
-                copy_query,
-                copy_key,
-                A_in_regs=not is_first,
-            )
-            score_mn = layout_utils.reshape_acc_to_mn(accumulator_score)
-            score_coordinates = layout_utils.reshape_acc_to_mn(
-                tiled_mma_qk.get_slice(thread).partition_C(
-                    cute.make_identity_tensor((self.tile_m, self.tile_n))
+            if const_expr(self.parallel_qk):
+                warp_id = thread >> Int32(5)
+                lane = thread & Int32(31)
+                accumulator_score = cute.make_rmem_tensor(
+                    tiled_mma_qk.get_slice(thread).partition_shape_C(
+                        (self.tile_m, self.tile_n)
+                    ),
+                    Float32,
+                )
+                accumulator_score.fill(0.0)
+                warp_mma_gemm(
+                    tiled_mma_qk,
+                    accumulator_score,
+                    register_query,
+                    register_key,
+                    copy_source_query,
+                    copy_source_key,
+                    copy_query,
+                    copy_key,
+                    A_in_regs=not is_first,
+                )
+                score_mn = layout_utils.reshape_acc_to_mn(accumulator_score)
+                score_coordinates = layout_utils.reshape_acc_to_mn(
+                    tiled_mma_qk.get_slice(thread).partition_C(
+                        cute.make_identity_tensor((self.tile_m, self.tile_n))
+                    )
+                )
+                for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
+                    for n in cutlass.range_constexpr(cute.size(score_mn.shape[1])):
+                        coordinate = score_coordinates[m, n]
+                        if (coordinate[0] >= Int32(self.heads_per_kv)) | (
+                            Int64(key_bases[coordinate[1]]) < Int64(0)
+                        ):
+                            score_mn[m, n] = -Float32.inf
+                    acc_row = score_mn[m, None].load()
+                    local_max = cute_ops.fmax_reduce(acc_row, init_val=None, arch=120)
+                    warp_max = cute.arch.warp_reduction_max(
+                        local_max, threads_in_group=4
+                    )
+                    if (lane & Int32(3)) == Int32(0):
+                        shared_warp_max[warp_id, score_coordinates[m, 0][0]] = warp_max
+                cute.arch.sync_threads()
+
+                for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
+                    row_id = score_coordinates[m, 0][0]
+                    w0 = Float32(shared_warp_max[0, row_id])
+                    w1 = Float32(shared_warp_max[1, row_id])
+                    w2 = Float32(shared_warp_max[2, row_id])
+                    w3 = Float32(shared_warp_max[3, row_id])
+                    tile_max = fmax(fmax(w0, w1), fmax(w2, w3))
+                    row_max_prev = Float32(softmax.row_max[m])
+                    if const_expr(is_first):
+                        row_max_cur = tile_max
+                    else:
+                        row_max_cur = fmax(row_max_prev, tile_max)
+                    softmax.row_max[m] = row_max_cur
+                    row_max_safe = Float32(
+                        cutlass.select_(
+                            row_max_cur == -Float32.inf, Float32(0.0), row_max_cur
+                        )
+                    )
+                    acc_row = score_mn[m, None].load()
+                    acc_exp = cute.math.exp2(
+                        acc_row * score_scale - row_max_safe * score_scale,
+                        fastmath=True,
+                    )
+                    score_mn[m, None].store(acc_exp)
+                    for n in cutlass.range_constexpr(cute.size(score_mn.shape[1])):
+                        coordinate = score_coordinates[m, n]
+                        shared_probability[coordinate[0], coordinate[1]] = BFloat16(
+                            score_mn[m, n]
+                        )
+                    local_sum = cute_ops.fadd_reduce(acc_exp, init_val=None, arch=120)
+                    warp_sum = cute_ops.warp_reduce(local_sum, operator.add, width=4)
+                    if (lane & Int32(3)) == Int32(0):
+                        shared_warp_sum[warp_id, row_id] = warp_sum
+                        if warp_id == Int32(0):
+                            if const_expr(is_first):
+                                shared_row_scale[row_id] = Float32(1.0)
+                            else:
+                                shared_row_scale[row_id] = cute.math.exp2(
+                                    (row_max_prev - row_max_safe) * score_scale,
+                                    fastmath=True,
+                                )
+
+                if const_expr(overlap_v_fp8):
+                    vectors_per_row = _HEAD_DIM // 16
+                    n_iters = self.tile_n * vectors_per_row // self.threads
+                    for vector_iter in cutlass.range_constexpr(n_iters):
+                        linear_vector = thread + Int32(vector_iter * self.threads)
+                        token = linear_vector // Int32(vectors_per_row)
+                        dimension_base = (
+                            linear_vector % Int32(vectors_per_row)
+                        ) * Int32(16)
+                        self._store_fp8_raw_to_bf16_shared(
+                            Uint32(v_raw[vector_iter, 0]),
+                            Uint32(v_raw[vector_iter, 1]),
+                            Uint32(v_raw[vector_iter, 2]),
+                            Uint32(v_raw[vector_iter, 3]),
+                            shared_value,
+                            token,
+                            dimension_base,
+                        )
+                cute.arch.sync_threads()
+
+                if warp_id == Int32(0):
+                    for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
+                        row_id = score_coordinates[m, 0][0]
+                        tile_sum = (
+                            Float32(shared_warp_sum[0, row_id])
+                            + Float32(shared_warp_sum[1, row_id])
+                        ) + (
+                            Float32(shared_warp_sum[2, row_id])
+                            + Float32(shared_warp_sum[3, row_id])
+                        )
+                        if const_expr(is_first):
+                            softmax.row_sum[m] = tile_sum
+                        else:
+                            softmax.row_sum[m] = (
+                                Float32(softmax.row_sum[m])
+                                * Float32(shared_row_scale[row_id])
+                                + tile_sum
+                            )
+            else:
+                if thread < Int32(self.qk_warps * 32):
+                    accumulator_score = cute.make_rmem_tensor(
+                        tiled_mma_qk.get_slice(thread).partition_shape_C(
+                            (self.tile_m, self.tile_n)
+                        ),
+                        Float32,
+                    )
+                    accumulator_score.fill(0.0)
+                    warp_mma_gemm(
+                        tiled_mma_qk,
+                        accumulator_score,
+                        register_query,
+                        register_key,
+                        copy_source_query,
+                        copy_source_key,
+                        copy_query,
+                        copy_key,
+                        A_in_regs=not is_first,
+                    )
+                    score_mn = layout_utils.reshape_acc_to_mn(accumulator_score)
+                    score_coordinates = layout_utils.reshape_acc_to_mn(
+                        tiled_mma_qk.get_slice(thread).partition_C(
+                            cute.make_identity_tensor((self.tile_m, self.tile_n))
+                        )
+                    )
+                    for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
+                        for n in cutlass.range_constexpr(cute.size(score_mn.shape[1])):
+                            coordinate = score_coordinates[m, n]
+                            if (coordinate[0] >= Int32(self.heads_per_kv)) | (
+                                Int64(key_bases[coordinate[1]]) < Int64(0)
+                            ):
+                                score_mn[m, n] = -Float32.inf
+
+                    row_scale = softmax.online_softmax(
+                        accumulator_score,
+                        is_first=is_first,
+                        check_inf=True,
+                    )
+                    for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
+                        for n in cutlass.range_constexpr(cute.size(score_mn.shape[1])):
+                            coordinate = score_coordinates[m, n]
+                            shared_probability[coordinate[0], coordinate[1]] = BFloat16(
+                                score_mn[m, n]
+                            )
+                        if score_coordinates[m, 0][1] == Int32(0):
+                            shared_row_scale[score_coordinates[m, 0][0]] = row_scale[m]
+
+                cute.arch.sync_threads()
+
+            output_mn = layout_utils.reshape_acc_to_mn(accumulator_output)
+            output_coordinates = layout_utils.reshape_acc_to_mn(
+                tiled_mma_pv.get_slice(thread).partition_C(
+                    cute.make_identity_tensor((self.tile_m, _HEAD_DIM))
                 )
             )
-            for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
-                for n in cutlass.range_constexpr(cute.size(score_mn.shape[1])):
-                    coordinate = score_coordinates[m, n]
-                    if (coordinate[0] >= Int32(self.heads_per_kv)) | (
-                        Int64(key_bases[coordinate[1]]) < Int64(0)
-                    ):
-                        score_mn[m, n] = -Float32.inf
-
-            row_scale = softmax.online_softmax(
-                accumulator_score,
-                is_first=is_first,
-                check_inf=True,
+            if const_expr(not is_first):
+                for m in cutlass.range_constexpr(cute.size(output_mn.shape[0])):
+                    scale = Float32(shared_row_scale[output_coordinates[m, 0][0]])
+                    output_mn[m, None].store(output_mn[m, None].load() * scale)
+            warp_mma_gemm(
+                tiled_mma_pv,
+                accumulator_output,
+                register_probability,
+                register_value,
+                copy_source_probability,
+                copy_source_value,
+                copy_probability,
+                copy_value,
             )
-            for m in cutlass.range_constexpr(cute.size(score_mn.shape[0])):
-                for n in cutlass.range_constexpr(cute.size(score_mn.shape[1])):
-                    coordinate = score_coordinates[m, n]
-                    shared_probability[coordinate[0], coordinate[1]] = BFloat16(
-                        score_mn[m, n]
-                    )
-                if score_coordinates[m, 0][1] == Int32(0):
-                    shared_row_scale[score_coordinates[m, 0][0]] = row_scale[m]
-
-        cute.arch.sync_threads()
-
-        output_mn = layout_utils.reshape_acc_to_mn(accumulator_output)
-        output_coordinates = layout_utils.reshape_acc_to_mn(
-            tiled_mma_pv.get_slice(thread).partition_C(
-                cute.make_identity_tensor((self.tile_m, _HEAD_DIM))
-            )
-        )
-        if const_expr(not is_first):
-            for m in cutlass.range_constexpr(cute.size(output_mn.shape[0])):
-                scale = Float32(shared_row_scale[output_coordinates[m, 0][0]])
-                output_mn[m, None].store(output_mn[m, None].load() * scale)
-        warp_mma_gemm(
-            tiled_mma_pv,
-            accumulator_output,
-            register_probability,
-            register_value,
-            copy_source_probability,
-            copy_source_value,
-            copy_probability,
-            copy_value,
-        )
+            if thread == Int32(0):
+                shared_any_valid[0] = Int32(0)
         cute.arch.sync_threads()
 
     @cute.kernel
@@ -791,6 +1043,21 @@ class _SelectedPositionPagedForwardKernel:
             layout=cute.make_layout((self.tile_m,), stride=(1,)),
             byte_alignment=16,
         )
+        shared_warp_max = allocator.allocate_tensor(
+            element_type=Float32,
+            layout=cute.make_layout((4, self.tile_m), stride=(self.tile_m, 1)),
+            byte_alignment=16,
+        )
+        shared_warp_sum = allocator.allocate_tensor(
+            element_type=Float32,
+            layout=cute.make_layout((4, self.tile_m), stride=(self.tile_m, 1)),
+            byte_alignment=16,
+        )
+        shared_any_valid = allocator.allocate_tensor(
+            element_type=Int32,
+            layout=cute.make_layout((1,), stride=(1,)),
+            byte_alignment=4,
+        )
         key_bases = allocator.allocate_tensor(
             element_type=Int64,
             layout=cute.make_layout((self.tile_n,), stride=(1,)),
@@ -801,6 +1068,8 @@ class _SelectedPositionPagedForwardKernel:
             layout=cute.make_layout((self.tile_n,), stride=(1,)),
             byte_alignment=16,
         )
+        if thread == Int32(0):
+            shared_any_valid[0] = Int32(0)
 
         first_query_head = kv_head * Int32(self.heads_per_kv)
         if (_pointer_as_int64(query, Int64(0)) & Int64(15)) == Int64(0):
@@ -847,7 +1116,11 @@ class _SelectedPositionPagedForwardKernel:
                 query_element += Int32(self.threads)
         cute.arch.sync_threads()
 
-        qk_thread = thread % Int32(self.qk_warps * 32)
+        qk_thread = (
+            thread
+            if const_expr(self.parallel_qk)
+            else thread % Int32(self.qk_warps * 32)
+        )
         thread_mma_qk = tiled_mma_qk.get_slice(qk_thread)
         thread_mma_pv = tiled_mma_pv.get_slice(thread)
         register_query = thread_mma_qk.make_fragment_A(
@@ -927,6 +1200,9 @@ class _SelectedPositionPagedForwardKernel:
             shared_value,
             shared_probability,
             shared_row_scale,
+            shared_warp_max,
+            shared_warp_sum,
+            shared_any_valid,
             num_cache_pages,
             table_width,
             thread,
@@ -946,6 +1222,7 @@ class _SelectedPositionPagedForwardKernel:
             copy_source_value,
             accumulator_output,
             softmax,
+            score_scale,
             is_first=True,
         )
         for local_tile in cutlass.range(tiles_per_split - Int32(1), unroll=1):
@@ -969,6 +1246,9 @@ class _SelectedPositionPagedForwardKernel:
                 shared_value,
                 shared_probability,
                 shared_row_scale,
+                shared_warp_max,
+                shared_warp_sum,
+                shared_any_valid,
                 num_cache_pages,
                 table_width,
                 thread,
@@ -988,31 +1268,73 @@ class _SelectedPositionPagedForwardKernel:
                 copy_source_value,
                 accumulator_output,
                 softmax,
+                score_scale,
                 is_first=False,
             )
 
-        if thread < Int32(self.qk_warps * 32):
-            output_scale = softmax.finalize()
-            score_coordinates = layout_utils.reshape_acc_to_mn(
-                tiled_mma_qk.get_slice(qk_thread).partition_C(
-                    cute.make_identity_tensor((self.tile_m, self.tile_n))
+        if const_expr(self.parallel_qk):
+            if thread < Int32(32):
+                score_coordinates = layout_utils.reshape_acc_to_mn(
+                    tiled_mma_qk.get_slice(thread).partition_C(
+                        cute.make_identity_tensor((self.tile_m, self.tile_n))
+                    )
                 )
-            )
-            if score_coordinates[0, 0][1] == Int32(0):
-                for m in cutlass.range_constexpr(cute.size(softmax.row_sum)):
-                    local_head = score_coordinates[m, 0][0]
-                    scale = output_scale[m]
-                    if const_expr(self.kv_is_fp8):
-                        scale *= v_scale
-                    shared_row_scale[local_head] = scale
-                    if const_expr(
-                        not self.direct_output or self.return_lse
-                    ) and local_head < Int32(self.heads_per_kv):
-                        query_head = first_query_head + local_head
-                        lse_offset = (
-                            row.to(Int64) * splits.to(Int64) + split.to(Int64)
-                        ) * Int64(self.q_heads) + query_head.to(Int64)
-                        partial_lse[lse_offset] = Float32(softmax.row_sum[m])
+                if (thread & Int32(3)) == Int32(0):
+                    for m in cutlass.range_constexpr(cute.size(softmax.row_sum)):
+                        local_head = score_coordinates[m, 0][0]
+                        row_sum_cur = Float32(softmax.row_sum[m])
+                        row_sum_is_zero_or_nan = (row_sum_cur == Float32(0.0)) | (
+                            row_sum_cur != row_sum_cur
+                        )
+                        safe_row_sum = Float32(
+                            cutlass.select_(
+                                row_sum_is_zero_or_nan, Float32(1.0), row_sum_cur
+                            )
+                        )
+                        scale = cute.arch.rcp_approx(safe_row_sum)
+                        if const_expr(self.kv_is_fp8):
+                            scale *= v_scale
+                        shared_row_scale[local_head] = scale
+                        if const_expr(
+                            not self.direct_output or self.return_lse
+                        ) and local_head < Int32(self.heads_per_kv):
+                            row_lse = (
+                                Float32(softmax.row_max[m]) * score_scale
+                                + cute.math.log2(safe_row_sum, fastmath=True)
+                            ) * Float32(math.log(2.0))
+                            final_lse = Float32(
+                                cutlass.select_(
+                                    row_sum_is_zero_or_nan, -Float32.inf, row_lse
+                                )
+                            )
+                            query_head = first_query_head + local_head
+                            lse_offset = (
+                                row.to(Int64) * splits.to(Int64) + split.to(Int64)
+                            ) * Int64(self.q_heads) + query_head.to(Int64)
+                            partial_lse[lse_offset] = final_lse
+        else:
+            if thread < Int32(self.qk_warps * 32):
+                output_scale = softmax.finalize()
+                score_coordinates = layout_utils.reshape_acc_to_mn(
+                    tiled_mma_qk.get_slice(qk_thread).partition_C(
+                        cute.make_identity_tensor((self.tile_m, self.tile_n))
+                    )
+                )
+                if score_coordinates[0, 0][1] == Int32(0):
+                    for m in cutlass.range_constexpr(cute.size(softmax.row_sum)):
+                        local_head = score_coordinates[m, 0][0]
+                        scale = output_scale[m]
+                        if const_expr(self.kv_is_fp8):
+                            scale *= v_scale
+                        shared_row_scale[local_head] = scale
+                        if const_expr(
+                            not self.direct_output or self.return_lse
+                        ) and local_head < Int32(self.heads_per_kv):
+                            query_head = first_query_head + local_head
+                            lse_offset = (
+                                row.to(Int64) * splits.to(Int64) + split.to(Int64)
+                            ) * Int64(self.q_heads) + query_head.to(Int64)
+                            partial_lse[lse_offset] = Float32(softmax.row_sum[m])
         cute.arch.sync_threads()
 
         output_mn = layout_utils.reshape_acc_to_mn(accumulator_output)
@@ -1543,7 +1865,7 @@ def _compile(
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
                     "attention.paged.selected_forward",
-                    7,
+                    8,
                     (
                         q_heads,
                         kv_heads,
