@@ -1038,7 +1038,6 @@ class _DenseExecutionState:
 class _CublasMxfp8ExecutionState:
     lowering: _DenseLowering
     device: torch.device
-    alpha_one: torch.Tensor | None = None
 
     def run(
         self,
@@ -1093,24 +1092,12 @@ class _CublasMxfp8ExecutionState:
             b2d = b.squeeze(-1).view(torch.float4_e2m1fn_x2)
             sfa_flat = _scale_fp4(sfa, r_pad)
             sfb_flat = _scale_fp4(sfb, n_pad)
-            tb = self.alpha_one if self.alpha_one is not None else _cached_alpha_one(self.device)
             if alpha is not None:
-                ta = alpha.reshape(1)
-                scale_a_list = [sfa_flat, ta]
-                scale_b_list = [sfb_flat, tb]
-                recipes = [
-                    int(ScalingType.BlockWise1x16.value),
-                    int(ScalingType.TensorWise.value),
-                ]
-                swizzles = [
-                    int(SwizzleType.SWIZZLE_32_4_4.value),
-                    int(SwizzleType.NO_SWIZZLE.value),
-                ]
-            else:
-                scale_a_list = [sfa_flat]
-                scale_b_list = [sfb_flat]
-                recipes = [int(ScalingType.BlockWise1x16.value)]
-                swizzles = [int(SwizzleType.SWIZZLE_32_4_4.value)]
+                raise ValueError("cuBLAS NVFP4 backend requires unit alpha")
+            scale_a_list = [sfa_flat]
+            scale_b_list = [sfb_flat]
+            recipes = [int(ScalingType.BlockWise1x16.value)]
+            swizzles = [int(SwizzleType.SWIZZLE_32_4_4.value)]
 
             def _launch():
                 torch.ops.aten._scaled_mm_v2.out(
@@ -1170,11 +1157,7 @@ class _CublasMxfp8ExecutionState:
 
 def _materialize_dense(lowering, device):
     if lowering.cublas_mxfp8:
-        return _CublasMxfp8ExecutionState(
-            lowering,
-            device,
-            _cached_alpha_one(device) if lowering.sf_vec_size == 16 else None,
-        )
+        return _CublasMxfp8ExecutionState(lowering, device)
     programs = _compile_dense_lowering(lowering.to_dict(), device.index)
     return _DenseExecutionState(
         lowering,

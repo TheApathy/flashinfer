@@ -529,14 +529,10 @@ def _cublas_canonical_config(query):
 
 
 def _cublas_mxfp8_supported(query, device=None):
-    if query.recipe == "mxfp8":
-        alpha_ok = query.alpha_mode == "unit"
-    elif query.recipe == "nvfp4":
-        alpha_ok = query.alpha_mode in ("unit", "tensor")
-    else:
+    if query.recipe not in ("mxfp8", "nvfp4"):
         return False
     return (
-        alpha_ok
+        query.alpha_mode == "unit"
         and query.batch == 1
         and query.output_dtype == "bfloat16"
         and not query.deterministic_output

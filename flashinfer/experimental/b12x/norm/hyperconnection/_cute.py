@@ -1292,7 +1292,9 @@ class _PackedCombineNormNVFP4:
         k_tiles = Int32((self.streams * self.hidden_size // 16) // 4)
 
         for s in cutlass.range_constexpr(self.streams):
-            logit = Float32(logits[tok_i * logits_stride + Int64(s)])
+            logit = Float32(logits[tok_i * logits_stride + Int64(s)]) / Float32(
+                self.streams
+            )
             scale = Float32(2.0) * _sigmoid(logit)
             stream_bytes = tok_bytes + Int64(s * self.hidden_size * 2)
             st_words = ld_global_cs_v4_u32(
