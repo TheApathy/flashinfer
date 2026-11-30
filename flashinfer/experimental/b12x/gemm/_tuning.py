@@ -521,7 +521,7 @@ def _cublas_mxfp8_supported(query, device=None):
         and not query.sfb_k_replicated
         and not query.overrides
         and query.in_features % 128 == 0
-        and query.out_features % 128 == 0
+        and query.out_features % 16 == 0
         and (device is None or device.compute_capability in ((12, 0), (12, 1)))
     )
 
@@ -537,7 +537,7 @@ def _use_default_cublas_mxfp8(query, device):
     if sm_count is None or sm_count > 64:
         return False
     plan_m = query.expected_m if query.expected_m is not None else query.max_rows
-    return plan_m >= 8192 or (plan_m >= 2048 and query.in_features > query.out_features)
+    return plan_m >= 4096 or (plan_m >= 2048 and query.in_features > query.out_features)
 
 
 def validate_config(query, config, device):

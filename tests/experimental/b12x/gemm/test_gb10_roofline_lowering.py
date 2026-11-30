@@ -635,20 +635,30 @@ def test_mxfp8_low_sm_large_prefill_defaults_to_cublas_and_respects_determinism(
     cfg_sm120 = DENSE_TUNING.default_config(q_out_8k, SM120)
     assert cfg_sm120.backend == "cutedsl"
 
-    # At M=4096, K > N (out_proj) selects cuBLAS while N > K (in_proj) uses CuTeDSL (128, 128) BK64.
+    # At M=4096, cuBLAS is selected across both K>N and wide-N (including N%128!=0 like 16480).
     q_out_4k = replace(q_out_8k, max_rows=4096, expected_m=4096)
     assert DENSE_TUNING.default_config(q_out_4k, GB10).backend == "cublas"
 
     q_in_4k = replace(
         q_out_4k,
         in_features=2560,
+        out_features=16480,
+    )
+    assert DENSE_TUNING.default_config(q_in_4k, GB10).backend == "cublas"
+
+    # At M=2048, wide-N (N>K) stays on CuTeDSL (128, 128) BK64.
+    q_in_2k = replace(
+        q_out_4k,
+        max_rows=2048,
+        expected_m=2048,
+        in_features=2560,
         out_features=16384,
     )
-    cfg_in_4k = DENSE_TUNING.default_config(q_in_4k, GB10)
-    assert cfg_in_4k.backend == "cutedsl"
-    lowering_in_4k = _configured_lowering(q_in_4k, cfg_in_4k, GB10)
-    assert lowering_in_4k.mma_tiler_mn == (128, 128)
-    assert lowering_in_4k.tile_k == 64
+    cfg_in_2k = DENSE_TUNING.default_config(q_in_2k, GB10)
+    assert cfg_in_2k.backend == "cutedsl"
+    lowering_in_2k = _configured_lowering(q_in_2k, cfg_in_2k, GB10)
+    assert lowering_in_2k.mma_tiler_mn == (128, 128)
+    assert lowering_in_2k.tile_k == 64
 
     # Blockscaled quantized_query exposes alpha_mode="unit" for mxfp8 so cuBLAS is eligible.
     from b12x.gemm.blockscaled._tuning import quantized_query
