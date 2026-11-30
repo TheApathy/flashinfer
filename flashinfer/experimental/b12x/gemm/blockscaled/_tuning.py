@@ -132,7 +132,7 @@ def quantized_query(query, *, expected_m):
         in_features=query.padded_in_features,
         out_features=query.out_features,
         output_mode="functional" if functional else "provided",
-        alpha_mode="unit" if functional else "tensor",
+        alpha_mode="unit" if (functional or query.recipe == "mxfp8") else "tensor",
         expected_m=expected_m,
         codegen=query.codegen,
         autotune_effort=query.autotune_effort,

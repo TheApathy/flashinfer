@@ -5,7 +5,7 @@ from __future__ import annotations
 import b12x._lib.dense_gemm.buffers as _module__lib_dense_gemm_buffers
 
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -21,7 +21,13 @@ from b12x.preparation import (
     current_prepared_state,
 )
 from b12x.preparation.types import plan_from_handle, require_prepared
-from ._tuning import DenseGemmQuery, TUNING, launch_options, operand_options
+from ._tuning import (
+    DenseGemmQuery,
+    TUNING,
+    _use_default_cublas_mxfp8,
+    launch_options,
+    operand_options,
+)
 
 
 def _metadata_operands(query):
@@ -108,11 +114,17 @@ def _default_lowering(query, device):
         ):
             constraints.setdefault("_tile_k_override", 128)
         constraints.setdefault("_split_k_slices_override", 1)
-    return _lower_query(query, device, constraints)
+    lowering = _lower_query(query, device, constraints)
+    if _use_default_cublas_mxfp8(query, device):
+        lowering = replace(lowering, cublas_mxfp8=True)
+    return lowering
 
 
 def _configured_lowering(query, config, device):
-    return _lower_query(query, device, launch_options(query, config))
+    lowering = _lower_query(query, device, launch_options(query, config))
+    if config.backend == "cublas":
+        lowering = replace(lowering, cublas_mxfp8=True)
+    return lowering
 
 
 def _split_k_elements(p):
@@ -180,6 +192,8 @@ def plan(query: DenseGemmQuery, *, invocation=FrozenMapping(), override=None):
 
     def memory(config, device):
         p = lower(config, device)
+        if p.cublas_mxfp8:
+            return MemoryRequirements((), ())
         needed = _split_k_elements(p)
         scratch = ()
         if query.workspace_form == "provided" and needed:
@@ -254,11 +268,15 @@ def plan(query: DenseGemmQuery, *, invocation=FrozenMapping(), override=None):
         override=override,
         shared=True,
         _compile_jobs=lambda config, device: (
-            CompileJob.create(
-                "b12x._lib.dense_gemm.preparation:_compile_dense_lowering",
-                lower(config, device).to_dict(),
-                CompileJob.DEVICE_ORDINAL,
-            ),
+            ()
+            if config.backend == "cublas"
+            else (
+                CompileJob.create(
+                    "b12x._lib.dense_gemm.preparation:_compile_dense_lowering",
+                    lower(config, device).to_dict(),
+                    CompileJob.DEVICE_ORDINAL,
+                ),
+            )
         ),
         _memory_requirements=memory,
         _materialize=materialize,

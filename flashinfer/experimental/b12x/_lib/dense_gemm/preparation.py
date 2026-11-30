@@ -116,6 +116,7 @@ class _DenseLowering:
     direct_m1_wo_a_inputs: bool
     programmatic_serialization: bool
     evict_first: bool
+    cublas_mxfp8: bool = False
 
     def to_dict(self):
         from dataclasses import asdict
@@ -793,6 +794,8 @@ def _lower_dense_gemm(
 def _compile_dense_lowering(payload, device_ordinal):
     """Compile exact production launchers from metadata, without tensor storage."""
     p = _DenseLowering.from_dict(payload)
+    if p.cublas_mxfp8:
+        return {}
     split = p.policy.split_k_slices > 1
     atomic = split and p.policy.split_k_atomic_bf16
     output_type = "float32" if split and not atomic else p.c_dtype
@@ -1031,7 +1034,95 @@ class _DenseExecutionState:
         return out
 
 
+@dataclass(frozen=True)
+class _CublasMxfp8ExecutionState:
+    lowering: _DenseLowering
+    device: torch.device
+
+    def run(
+        self,
+        lhs,
+        rhs,
+        out=None,
+        *,
+        alpha=None,
+        stream=None,
+        rhs_values_tiled=None,
+        quantized_c=None,
+        x_bf16=None,
+        w_gscale=None,
+        row_scale=None,
+        split_k_workspace=None,
+    ):
+        del rhs_values_tiled, quantized_c, x_bf16, w_gscale, row_scale, split_k_workspace
+        p = self.lowering
+        a, sfa = lhs
+        b, sfb = rhs
+        m = int(a.shape[0])
+        if m > p.m:
+            raise ValueError("dense execution exceeds its planned capacity")
+        if m == 0:
+            return (
+                out
+                if out is not None
+                else _empty_dense_gemm_output(
+                    0, p.n, p.l, dtype=getattr(torch, p.c_dtype), device=self.device
+                )
+            )
+        if out is None:
+            out = _empty_dense_gemm_output(
+                m, p.n, p.l, dtype=getattr(torch, p.c_dtype), device=self.device
+            )
+        r_pad = ((m + 127) // 128) * 128
+        n_pad = ((p.n + 127) // 128) * 128
+        c_pad = (((p.k // 32) + 3) // 4) * 4
+
+        def _scale_2d(sf, rows_p):
+            sf_u8 = sf.view(torch.uint8)
+            if sf_u8.ndim == 6:
+                sf_u8 = sf_u8.permute(5, 2, 4, 0, 1, 3)
+            return sf_u8.reshape(rows_p, c_pad).view(torch.float8_e8m0fnu)
+
+        a2d = a.squeeze(-1)
+        b2d = b.squeeze(-1)
+        out2d = out.squeeze(-1)
+        sfa2d = _scale_2d(sfa, r_pad)
+        sfb2d = _scale_2d(sfb, n_pad)
+        stream_int = cuda_stream_to_int(stream)
+        cur_stream = torch.cuda.current_stream(self.device)
+        if stream_int and stream_int != cur_stream.cuda_stream:
+            with torch.cuda.stream(
+                torch.cuda.ExternalStream(stream_int, device=self.device)
+            ):
+                torch.ops.aten._scaled_mm.out(
+                    a2d,
+                    b2d.t(),
+                    sfa2d,
+                    sfb2d,
+                    None,
+                    None,
+                    out2d.dtype,
+                    False,
+                    out=out2d,
+                )
+        else:
+            torch.ops.aten._scaled_mm.out(
+                a2d,
+                b2d.t(),
+                sfa2d,
+                sfb2d,
+                None,
+                None,
+                out2d.dtype,
+                False,
+                out=out2d,
+            )
+        return out
+
+
 def _materialize_dense(lowering, device):
+    if lowering.cublas_mxfp8:
+        return _CublasMxfp8ExecutionState(lowering, device)
     programs = _compile_dense_lowering(lowering.to_dict(), device.index)
     return _DenseExecutionState(
         lowering,

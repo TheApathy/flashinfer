@@ -605,3 +605,63 @@ print(json.dumps({"dense": dense_report, "bfp8": bfp8_report, "gdn": gdn_report}
     assert len(dense_keys) == 4
     assert len(bfp8_keys) == 5
     assert report["gdn"]["gb10"] != report["gdn"]["sm120"]
+
+
+def test_mxfp8_low_sm_large_prefill_defaults_to_cublas_and_respects_determinism() -> None:
+    q_out_8k = DenseGemmQuery(
+        recipe="mxfp8",
+        entry_point="gemm.mm",
+        weight_storage="native",
+        output_dtype="bfloat16",
+        batch=1,
+        max_rows=8192,
+        in_features=6144,
+        out_features=2560,
+        output_mode="provided",
+        alpha_mode="unit",
+        expected_m=8192,
+    )
+    cfg_gb10 = DENSE_TUNING.default_config(q_out_8k, GB10)
+    assert cfg_gb10.backend == "cublas"
+    assert _configured_lowering(q_out_8k, cfg_gb10, GB10).cublas_mxfp8 is True
+
+    # Deterministic mode must keep the deterministic CuTeDSL kernel.
+    q_det = replace(q_out_8k, deterministic_output=True)
+    cfg_det = DENSE_TUNING.default_config(q_det, GB10)
+    assert cfg_det.backend == "cutedsl"
+    assert _configured_lowering(q_det, cfg_det, GB10).cublas_mxfp8 is False
+
+    # High-SM Blackwell keeps CuTeDSL default.
+    cfg_sm120 = DENSE_TUNING.default_config(q_out_8k, SM120)
+    assert cfg_sm120.backend == "cutedsl"
+
+    # At M=4096, K > N (out_proj) selects cuBLAS while N > K (in_proj) uses CuTeDSL (128, 128) BK64.
+    q_out_4k = replace(q_out_8k, max_rows=4096, expected_m=4096)
+    assert DENSE_TUNING.default_config(q_out_4k, GB10).backend == "cublas"
+
+    q_in_4k = replace(
+        q_out_4k,
+        in_features=2560,
+        out_features=16384,
+    )
+    cfg_in_4k = DENSE_TUNING.default_config(q_in_4k, GB10)
+    assert cfg_in_4k.backend == "cutedsl"
+    lowering_in_4k = _configured_lowering(q_in_4k, cfg_in_4k, GB10)
+    assert lowering_in_4k.mma_tiler_mn == (128, 128)
+    assert lowering_in_4k.tile_k == 64
+
+    # Blockscaled quantized_query exposes alpha_mode="unit" for mxfp8 so cuBLAS is eligible.
+    from b12x.gemm.blockscaled._tuning import quantized_query
+
+    bs_q = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=8192,
+        in_features=6144,
+        padded_in_features=6144,
+        out_features=2560,
+        expected_m=8192,
+    )
+    qq = quantized_query(bs_q, expected_m=8192)
+    assert qq.alpha_mode == "unit"
+    assert DENSE_TUNING.default_config(qq, GB10).backend == "cublas"
+

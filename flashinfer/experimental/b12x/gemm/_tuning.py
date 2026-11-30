@@ -485,7 +485,7 @@ def knob_values(query):
     else:
         split_k_values = (None,)
     return dict(
-        backend=("cutedsl",),
+        backend=("cutedsl", "cublas") if _cublas_mxfp8_supported(query) else ("cutedsl",),
         tile_m=(16, 32, 64, 128),
         tile_n=(16, 32, 64, 128),
         tile_k=(128, 256, 512, 1024)
@@ -511,9 +511,57 @@ def knob_values(query):
     )
 
 
+def _cublas_mxfp8_supported(query, device=None):
+    return (
+        query.recipe == "mxfp8"
+        and query.batch == 1
+        and query.output_dtype == "bfloat16"
+        and query.alpha_mode == "unit"
+        and not query.deterministic_output
+        and not query.sfb_k_replicated
+        and not query.overrides
+        and query.in_features % 128 == 0
+        and query.out_features % 128 == 0
+        and (device is None or device.compute_capability in ((12, 0), (12, 1)))
+    )
+
+
+def _use_default_cublas_mxfp8(query, device):
+    if not _cublas_mxfp8_supported(query, device):
+        return False
+    sm_count = (
+        query.sm_count
+        if query.sm_count is not None
+        else (None if device is None else device.sm_count)
+    )
+    if sm_count is None or sm_count > 64:
+        return False
+    plan_m = query.expected_m if query.expected_m is not None else query.max_rows
+    return plan_m >= 8192 or (plan_m >= 2048 and query.in_features > query.out_features)
+
+
 def validate_config(query, config, device):
     if not isinstance(config, DenseGemmConfig):
         raise ValueError("dense GEMM requires a typed launch config")
+    if config.backend == "cublas":
+        if not _cublas_mxfp8_supported(query, device):
+            raise ValueError("cuBLAS MXFP8 requires eligible SM120/121 unit-alpha MXFP8 GEMM")
+        canonical = DenseGemmConfig(
+            backend="cublas",
+            tile_m=128,
+            tile_n=128,
+            tile_k=128,
+            load_path="tma",
+            swap_ab=False,
+            split_k_slices=1,
+            large_m_unroll=True,
+            target_occupancy=None,
+            programmatic_serialization=False,
+            evict_first=False,
+        )
+        if config != canonical:
+            raise ValueError("cuBLAS MXFP8 backend uses canonical launch metadata")
+        return
     for name, values in knob_values(query).items():
         value = getattr(config, name)
         if not any(
@@ -697,6 +745,20 @@ def validate_config(query, config, device):
 def default_config(query, device):
     from ._preparation import _default_lowering
 
+    if _use_default_cublas_mxfp8(query, device):
+        return DenseGemmConfig(
+            backend="cublas",
+            tile_m=128,
+            tile_n=128,
+            tile_k=128,
+            load_path="tma",
+            swap_ab=False,
+            split_k_slices=1,
+            large_m_unroll=True,
+            target_occupancy=None,
+            programmatic_serialization=False,
+            evict_first=False,
+        )
     p = _default_lowering(query, device)
     fp4 = query.recipe in ("nvfp4", "mxfp4")
     fp8 = query.recipe in ("mxfp8", "tensor_fp8", "block_fp8")
@@ -844,14 +906,30 @@ def _parameters(query, device):
         n_tiles = (query.out_features + p["tile_n"] - 1) // p["tile_n"]
         return n_tiles < 3 * sm_count
 
+    def cublas_canonical(p):
+        if p["backend"] != "cublas":
+            return True
+        return (
+            p["tile_m"] == 128
+            and p["tile_n"] == 128
+            and p["tile_k"] == 128
+            and p["load_path"] == "tma"
+            and not p["swap_ab"]
+            and p["split_k_slices"] == 1
+            and p["large_m_unroll"] is True
+            and p["target_occupancy"] is None
+            and not p["programmatic_serialization"]
+            and not p["evict_first"]
+        )
+
     constrained = not query.overrides and query.batch == 1
     return ParameterSpace.create(
         TUNING.knobs,
         values=values,
         autotune_effort=query.autotune_effort,
-        predicates=(dependent_loads, short_unswapped_async, bounded_prefill_k_tile)
+        predicates=(cublas_canonical, dependent_loads, short_unswapped_async, bounded_prefill_k_tile)
         if constrained
-        else (dependent_loads,),
+        else (cublas_canonical, dependent_loads),
         efficiency_predicates=(
             bounded_row_padding,
             narrow_output_swap,
@@ -886,9 +964,9 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=38,
+    candidate_contract_version=39,
     knobs=(
-        Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
+        Knob(name="backend", values=("cutedsl", "cublas"), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),
         Knob(name="tile_n", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),
         Knob(

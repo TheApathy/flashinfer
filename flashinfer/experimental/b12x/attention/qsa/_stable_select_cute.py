@@ -56,7 +56,7 @@ class StableSelectionKernel:
         score_base = row.to(Int64) * stride
         length = lengths[row].to(Int32)
         selected = cutlass.min(length, Int32(self.budget))
-        if length <= self.budget:
+        if length >= Int32(0) and length <= self.budget:
             carry = cutlass.min(
                 cutlass.min(eligible[row].to(Int32), group_offset), Int32(self.budget)
             )
@@ -72,7 +72,7 @@ class StableSelectionKernel:
                         value = scores[score_base + column.to(Int64)].to(Float32)
                 ids[base + column.to(Int64)] = identifier
                 values[base + column.to(Int64)] = value
-        else:
+        elif length > self.budget:
             allocator = cutlass.utils.SmemAllocator()
             minima = allocator.allocate_tensor(
                 Float32, cute.make_layout((8,)), byte_alignment=16
@@ -208,7 +208,7 @@ def compile_stable_selection(budget, device, input_order=False, indices_only=Fal
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "attention.qsa.stable_selection",
-                3,
+                4,
                 compile_key,
             ),
         )

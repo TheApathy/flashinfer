@@ -751,7 +751,7 @@ class _PackedExecutionState:
                 (packed_values.view(m, stored_k, 1), scale_view),
                 (values.view(q.out_features, stored_k, 1), scales),
                 out=out.view(m, q.out_features, 1),
-                alpha=alpha,
+                alpha=None if q.recipe == "mxfp8" else alpha,
                 stream=stream,
                 split_k_workspace=partials,
             )
@@ -891,6 +891,11 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
         core = (
             None
             if p is None
+            else _module__lib_dense_gemm_preparation._CublasMxfp8ExecutionState(
+                p,
+                resolved_device,
+            )
+            if p.cublas_mxfp8
             else _module__lib_dense_gemm_preparation._DenseExecutionState(
                 p,
                 resolved_device,
@@ -904,6 +909,11 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
         short_core = (
             None
             if short is None
+            else _module__lib_dense_gemm_preparation._CublasMxfp8ExecutionState(
+                short,
+                resolved_device,
+            )
+            if short.cublas_mxfp8
             else _module__lib_dense_gemm_preparation._DenseExecutionState(
                 short,
                 resolved_device,
@@ -1567,14 +1577,21 @@ def _plan_fixed(query, *, invocation=FrozenMapping(), override=None):
             device.identity.sm_count,
         )
         target = torch.device("cuda", device.ordinal)
-        core = _module__lib_dense_gemm_preparation._DenseExecutionState(
-            p,
-            target,
-            programs["gemm"],
-            programs.get("reduce"),
-            _module__lib_dense_gemm_buffers._cached_alpha_one(target)
-            if p.alpha_is_one
-            else None,
+        core = (
+            _module__lib_dense_gemm_preparation._CublasMxfp8ExecutionState(
+                p,
+                target,
+            )
+            if p.cublas_mxfp8
+            else _module__lib_dense_gemm_preparation._DenseExecutionState(
+                p,
+                target,
+                programs["gemm"],
+                programs.get("reduce"),
+                _module__lib_dense_gemm_buffers._cached_alpha_one(target)
+                if p.alpha_is_one
+                else None,
+            )
         )
         scale = None
         if query.recipe == "tensor_fp8":

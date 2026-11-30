@@ -797,7 +797,7 @@ class DSATiledTopkKernel:
 
         need_radix = total_len > topk_static
 
-        if not need_radix:
+        if (not need_radix) and (length >= Int32(0)):
             i = Int32(tx)
             while i < topk_static:
                 is_valid = i < total_len
@@ -1669,7 +1669,7 @@ def run_tiled_topk(
     )
     compile_spec = KernelCompileSpec.from_key(
         "attention.indexer.tiled_topk",
-        4,
+        5,
         cache_key,
         labels=(
             "input",
@@ -1879,7 +1879,7 @@ def run_row_topk(
     )
     compile_spec = KernelCompileSpec.from_key(
         "attention.indexer.row_topk",
-        4,
+        5,
         cache_key,
         labels=(
             "logits",

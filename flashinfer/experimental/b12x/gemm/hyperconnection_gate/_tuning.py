@@ -158,6 +158,14 @@ def parameters(query, device):
 
 def default_config(query, device):
     if _fused_supported(device):
+        if query.max_rows >= 256 and 128 * 32 * query.streams <= 16384:
+            return Config(
+                tile_m=128,
+                tile_h=32,
+                tile_k=64,
+                num_warps=8,
+                num_stages=3,
+            )
         return Config()
     existing = GEMV_TUNING.default_config(projection_query(query), device)
     return Config(

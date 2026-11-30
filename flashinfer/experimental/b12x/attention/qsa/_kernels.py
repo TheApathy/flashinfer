@@ -585,7 +585,10 @@ def _score_representatives_kernel(
     chunk_eligible = tl.minimum(tl.maximum(eligible - GROUP_OFFSET, 0), GROUP_COUNT)
     if group_block == 0:
         tl.store(eligible_counts + row, eligible)
-        tl.store(merge_lengths + row, carry_count + chunk_eligible)
+        merge_len = carry_count + chunk_eligible
+        if GROUP_OFFSET > 0:
+            merge_len = tl.where(chunk_eligible > 0, merge_len, -1)
+        tl.store(merge_lengths + row, merge_len)
     local_groups = group_block * BLOCK_G + tl.arange(0, BLOCK_G)
     groups = GROUP_OFFSET + local_groups
     group_mask = local_groups < GROUP_COUNT
@@ -698,7 +701,10 @@ def _score_representatives_tiled_kernel(
     chunk_eligible = tl.minimum(tl.maximum(eligible - GROUP_OFFSET, 0), GROUP_COUNT)
     if tl.program_id(1) == 0:
         tl.store(eligible_counts + rows, eligible, mask=row_mask)
-        tl.store(merge_lengths + rows, carry_count + chunk_eligible, mask=row_mask)
+        merge_len = carry_count + chunk_eligible
+        if GROUP_OFFSET > 0:
+            merge_len = tl.where(chunk_eligible > 0, merge_len, -1)
+        tl.store(merge_lengths + rows, merge_len, mask=row_mask)
     first_local = tl.program_id(1) * (BLOCK_G * GROUP_TILES)
     # Selection reads only each row's first merge_lengths columns, so groups
     # past a row's eligible count are neither scored nor stored.
@@ -775,8 +781,10 @@ def _stage_topk_carry_kernel(
     BLOCK_K: tl.constexpr,
 ):
     row = tl.program_id(0)
-    columns = tl.arange(0, BLOCK_K)
     eligible = tl.load(eligible_counts + row)
+    if eligible <= GROUP_OFFSET:
+        return
+    columns = tl.arange(0, BLOCK_K)
     carry_count = tl.minimum(tl.minimum(eligible, GROUP_OFFSET), GROUP_BUDGET)
     values = tl.load(
         prior_values + row * GROUP_BUDGET + columns,
@@ -830,6 +838,7 @@ def _remap_topk_group_ids_kernel(
 
 @triton.jit
 def _copy_stable_topk_kernel(
+    merge_lengths,
     stable_values,
     stable_ids,
     topk_values,
@@ -838,6 +847,8 @@ def _copy_stable_topk_kernel(
     BLOCK_K: tl.constexpr,
 ):
     row = tl.program_id(0)
+    if tl.load(merge_lengths + row) < 0:
+        return
     columns = tl.arange(0, BLOCK_K)
     mask = columns < GROUP_BUDGET
     values = tl.load(
@@ -1488,6 +1499,7 @@ def launch_stabilize_topk(
     greater_totals: torch.Tensor,
     group_offset: int,
     group_budget: int,
+    radix_topk_values: torch.Tensor | None = None,
 ) -> None:
     """Make threshold ties exact and stable by retaining lower group IDs."""
     rows = int(scores.shape[0])
@@ -1503,7 +1515,7 @@ def launch_stabilize_topk(
         merge_lengths=merge_lengths,
         prior_ids=prior_ids,
         eligible_counts=eligible_counts,
-        topk_values=topk_values,
+        topk_values=topk_values if radix_topk_values is None else radix_topk_values,
         stable_values=stable_values,
         stable_ids=stable_ids,
         group_offset=group_offset,
@@ -1515,6 +1527,7 @@ def launch_stabilize_topk(
     _launch_triton(
         _copy_stable_topk_kernel,
         (rows,),
+        merge_lengths,
         stable_values,
         stable_ids,
         topk_values,

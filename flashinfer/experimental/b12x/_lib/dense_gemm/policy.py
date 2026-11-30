@@ -97,6 +97,14 @@ def _select_default_mma_tiler_mn(
             if _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count):
                 return (128, 128)
             if (
+                2048 <= expected_m <= 4096
+                and n >= 8192
+                and k is not None
+                and 2048 <= k <= 4096
+                and _use_low_sm_dense_tactics(sm_count)
+            ):
+                return (128, 128)
+            if (
                 expected_m >= 2048
                 and not _use_low_sm_dense_tactics(sm_count)
                 and k is not None
@@ -294,6 +302,14 @@ def _select_mxfp8_tile_k(
         1536 <= plan_m <= 2048
         and n >= 4096
         and k >= 2048
+        and _use_low_sm_dense_tactics(sm_count)
+    ):
+        return 64
+    if (
+        expected_m is not None
+        and 2048 <= expected_m <= 4096
+        and n >= 8192
+        and 2048 <= k <= 4096
         and _use_low_sm_dense_tactics(sm_count)
     ):
         return 64

@@ -2564,6 +2564,20 @@ def _qsa_decode_impl(
     )
     stable_topk_blocks = math.ceil(int(score_workspace_width) / _STABLE_TOPK_BLOCK)
     stable_offset = int(topk_offset_bytes)
+    stable_values = _scratch_view(
+        scratch,
+        offset_bytes=stable_offset,
+        shape=(work_rows, group_budget),
+        dtype=torch.float32,
+    )
+    stable_offset += work_rows * group_budget * torch.float32.itemsize
+    stable_ids = _scratch_view(
+        scratch,
+        offset_bytes=stable_offset,
+        shape=(work_rows, group_budget),
+        dtype=torch.int32,
+    )
+    stable_offset += work_rows * group_budget * torch.int32.itemsize
     stable_count_nbytes = work_rows * stable_topk_blocks * torch.int32.itemsize
     tie_counts = _scratch_view(
         scratch,
@@ -2579,20 +2593,6 @@ def _qsa_decode_impl(
         dtype=torch.int32,
     )
     stable_offset += stable_count_nbytes
-    stable_values = _scratch_view(
-        scratch,
-        offset_bytes=stable_offset,
-        shape=(work_rows, group_budget),
-        dtype=torch.float32,
-    )
-    stable_offset += work_rows * group_budget * torch.float32.itemsize
-    stable_ids = _scratch_view(
-        scratch,
-        offset_bytes=stable_offset,
-        shape=(work_rows, group_budget),
-        dtype=torch.int32,
-    )
-    stable_offset += work_rows * group_budget * torch.int32.itemsize
     thresholds = _scratch_view(
         scratch,
         offset_bytes=stable_offset,
@@ -2709,21 +2709,14 @@ def _qsa_decode_impl(
             caps=caps,
             _prepared=None if programs is None else programs.support,
         )
-        prior_values = chunk_topk_values_b
-        prior_ids = chunk_topk_ids_b
-        final_ids = prior_ids
         for score_chunk in range(int(num_score_chunks)):
             group_offset = score_chunk * int(score_chunk_groups)
             group_count = min(
                 int(score_chunk_groups), int(caps.max_groups) - group_offset
             )
-            output_values = (
-                chunk_topk_values if score_chunk % 2 == 0 else chunk_topk_values_b
-            )
-            output_ids = chunk_topk_ids if score_chunk % 2 == 0 else chunk_topk_ids_b
             if group_offset:
                 launch_stage_topk_carry(
-                    prior_values=prior_values,
+                    prior_values=chunk_topk_values,
                     eligible_counts=chunk_eligible,
                     scores=chunk_scores,
                     group_offset=group_offset,
@@ -2748,18 +2741,18 @@ def _qsa_decode_impl(
             launch_topk_groups(
                 scores=chunk_scores,
                 eligible_counts=chunk_merge_lengths,
-                topk_values=output_values,
-                topk_group_ids=output_ids,
+                topk_values=chunk_topk_values_b,
+                topk_group_ids=chunk_topk_ids_b,
                 group_budget=group_budget,
                 _prepared=None if programs is None else programs.support,
             )
             launch_stabilize_topk(
                 scores=chunk_scores,
                 merge_lengths=chunk_merge_lengths,
-                prior_ids=prior_ids,
+                prior_ids=chunk_topk_ids,
                 eligible_counts=chunk_eligible,
-                topk_values=output_values,
-                topk_group_ids=output_ids,
+                topk_values=chunk_topk_values,
+                topk_group_ids=chunk_topk_ids,
                 tie_counts=chunk_tie_counts,
                 greater_counts=chunk_greater_counts,
                 stable_values=chunk_stable_values,
@@ -2768,10 +2761,10 @@ def _qsa_decode_impl(
                 greater_totals=chunk_greater_totals,
                 group_offset=group_offset,
                 group_budget=group_budget,
+                radix_topk_values=chunk_topk_values_b,
                 _prepared=None if programs is None else programs.support,
             )
-            prior_values, prior_ids = output_values, output_ids
-            final_ids = output_ids
+        final_ids = chunk_topk_ids
 
         selected = selected_positions[row_slice]
         if int(caps.dcp_size) == 1:
@@ -4062,10 +4055,7 @@ def select(
         is_prefilling=is_prefilling,
         selection_only=True,
     )
-    if binding.state.num_score_chunks % 2:
-        group_ids, scores = binding.topk_group_ids, binding.topk_values
-    else:
-        group_ids, scores = binding.topk_group_ids_b, binding.topk_values_b
+    group_ids, scores = binding.topk_group_ids, binding.topk_values
     rows = int(query.shape[0])
     return LocalSelection(group_ids=group_ids[:rows], scores=scores[:rows])
 
