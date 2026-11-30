@@ -814,16 +814,21 @@ def _w4a16_primary_launches(scratch, caps) -> _W4A16PrimaryLaunches:
             l2_cache_bytes = int(getattr(props, "L2_cache_size", 0) or 0)
             a4_fused_sum_dtype = "fp32"
             a4_fused_sum_slice = None
-            if core.prefill_fused_sum_fp32 and not caps.deterministic_output:
-                a4_fused_sum_slice = a4_fused_sum_slice_tiles(
-                    tokens, core.k, l2_cache_bytes
-                )
-                if a4_fused_sum_slice is None:
+            if not caps.deterministic_output:
+                n_tiles = core.k // 256
+                full_fp32_bytes = int(tokens) * int(core.k) * 4
+                if l2_cache_bytes > 0 and full_fp32_bytes <= l2_cache_bytes // 2:
+                    a4_fused_sum_slice = n_tiles
+                else:
                     a4_fused_sum_slice = a4_fused_sum_bf16_slice_tiles(
                         tokens, core.k, l2_cache_bytes
                     )
                     if a4_fused_sum_slice is not None:
                         a4_fused_sum_dtype = "bf16"
+                    elif core.prefill_fused_sum_fp32:
+                        a4_fused_sum_slice = a4_fused_sum_slice_tiles(
+                            tokens, core.k, l2_cache_bytes
+                        )
             a4_args = dict(
                 tokens=tokens,
                 topk=core.num_topk,

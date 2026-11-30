@@ -1101,13 +1101,36 @@ def test_a4_prefill_fused_sum_cpu_contract():
     assert a4_fused_sum_slice_tiles(4096, 384, l2_24m) is None
 
     assert A4PackedZeroBF16(hidden_size=2560).vecs_per_row == 320
+    assert a4_fused_sum_bf16_slice_tiles(2048, 2560, l2_24m) == 10
+    assert a4_fused_sum_bf16_slice_tiles(4096, 2560, l2_24m) == 4
     assert a4_fused_sum_bf16_slice_tiles(8192, 2560, l2_24m) == 2
-    assert a4_fused_sum_bf16_slice_tiles(16384, 2560, l2_24m) == 1
+    assert a4_fused_sum_bf16_slice_tiles(16384, 2560, l2_24m) == 2
     assert a4_fused_sum_bf16_slice_tiles(32768, 2560, l2_24m) is None
     bf16_launches = replace(
-        launches, fused_sum_dtype="bf16", fused_sum_slice_tiles=1, cast_out=None
+        launches, fused_sum_dtype="bf16", fused_sum_slice_tiles=2, cast_out=None
     )
     assert bf16_launches.fits_buffers(16384, 0, bf16_launches.scratch_bytes(16384))
+    fc2_fka = A4PackedPrefillGemm(
+        phase="fc2",
+        hidden_size=2560,
+        intermediate_size=640,
+        top_k=10,
+        warps=16,
+        fused_sum=True,
+        fused_sum_dtype="bf16",
+    )
+    assert fc2_fka.full_k_a is True
+    assert fc2_fka.shared_bytes <= 99 * 1024
+    fc2_large_k = A4PackedPrefillGemm(
+        phase="fc2",
+        hidden_size=4096,
+        intermediate_size=1024,
+        top_k=8,
+        warps=16,
+        fused_sum=True,
+        fused_sum_dtype="bf16",
+    )
+    assert fc2_large_k.full_k_a is False
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
