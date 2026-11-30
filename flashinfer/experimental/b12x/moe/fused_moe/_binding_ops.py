@@ -326,6 +326,98 @@ def _fake(
     pass
 
 
+@torch.library.custom_op(
+    "b12x::prepared_moe_shared_out",
+    mutates_args=("output", "scratch", "activation_amax", "scale_storage"),
+)
+def prepared_moe_shared_out(
+    a: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    shared_projected: torch.Tensor,
+    shared_gate: torch.Tensor,
+    output: torch.Tensor,
+    scratch: torch.Tensor,
+    scale_inputs: list[torch.Tensor],
+    scale_storage: list[torch.Tensor],
+    plan_handle: int,
+    input_scales_static: bool,
+    fast_math: bool | None,
+    activation_amax: torch.Tensor | None,
+    layer_idx: int | None,
+    route_expert_map: torch.Tensor | None,
+    output_expert_map: torch.Tensor | None,
+    scales_expanded: bool,
+    a4_prefill: bool | None,
+) -> None:
+    state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
+    binding = state.bind(
+        a=a,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        output=output,
+        scratch=scratch,
+        input_scales_static=input_scales_static,
+        fast_math=fast_math,
+        activation_amax=activation_amax,
+        layer_idx=layer_idx,
+        route_expert_map=route_expert_map,
+        output_expert_map=output_expert_map,
+        scales_expanded=scales_expanded,
+        a4_prefill=a4_prefill,
+        _scale_buffers=scale_storage or scale_inputs,
+        _weight_views_cache={},
+    )
+    binding = replace(
+        _bind_scale_buffers(binding, scale_storage or scale_inputs),
+        shared_projected=shared_projected,
+        shared_gate=shared_gate,
+    )
+    state.run(binding)
+
+
+@prepared_moe_shared_out.register_fake
+def _fake_shared(
+    a,
+    topk_weights,
+    topk_ids,
+    shared_projected,
+    shared_gate,
+    output,
+    scratch,
+    scale_inputs,
+    scale_storage,
+    plan_handle,
+    input_scales_static,
+    fast_math,
+    activation_amax,
+    layer_idx,
+    route_expert_map,
+    output_expert_map,
+    scales_expanded,
+    a4_prefill,
+) -> None:
+    pass
+
+
+def supports_a4_init_shared(plan, tokens: int) -> bool:
+    """Return True if the prepared MoE plan runs A4 BF16 fused-sum with init_shared."""
+    prepared = getattr(plan, "_prepared", None)
+    state = getattr(prepared, "state", None)
+    if state is None:
+        return False
+    variant = state.for_tokens(int(tokens)) if hasattr(state, "for_tokens") else state
+    w4a16 = getattr(variant, "w4a16_launches", None)
+    a4 = getattr(w4a16, "a4_prefill", None) if w4a16 is not None else None
+    return bool(
+        a4 is not None
+        and getattr(a4, "fused_sum", False)
+        and getattr(a4, "fused_sum_dtype", "") == "bf16"
+        and getattr(a4, "init_shared", None) is not None
+        and int(tokens) <= int(a4.tokens)
+    )
+
+
 def supports_prequant_mxfp8(plan, tokens: int) -> bool:
     """Return True if the prepared MoE plan accepts pre-quantized MXFP8 activations."""
     prepared = getattr(plan, "_prepared", None)

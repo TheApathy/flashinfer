@@ -1343,6 +1343,8 @@ class TPMoEFP4Binding:
     topk_sum_launch: object | None = None
     route_pack_launches: object | None = None
     a4_prefill_launches: object | None = None
+    shared_projected: torch.Tensor | None = None
+    shared_gate: torch.Tensor | None = None
     # The caller expanded every expert's NVFP4-CSF scales with expand_scales().
     scales_expanded: bool = False
     a_scales: torch.Tensor | None = None
@@ -14081,6 +14083,8 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 output=scatter_output,
                 launches=a4_launches,
                 prefill_sum_accum=prefill_sum_accum,
+                shared_projected=binding.shared_projected,
+                shared_gate=binding.shared_gate,
             )
         result = run_w4a16_moe(
             a,

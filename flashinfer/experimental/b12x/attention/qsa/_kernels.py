@@ -1510,32 +1510,34 @@ def launch_stabilize_topk(
     prepared = None
     if context is not None and not context[1]:
         prepared = context[0]["stable_selection"]
+    direct_write = int(group_offset) == 0
     raw = launch_stable_selection(
         scores=scores,
         merge_lengths=merge_lengths,
         prior_ids=prior_ids,
         eligible_counts=eligible_counts,
         topk_values=topk_values if radix_topk_values is None else radix_topk_values,
-        stable_values=stable_values,
-        stable_ids=stable_ids,
+        stable_values=topk_values if direct_write else stable_values,
+        stable_ids=topk_group_ids if direct_write else stable_ids,
         group_offset=group_offset,
         group_budget=group_budget,
         prepared=prepared,
     )
     if context is not None and context[1]:
         context[0]["stable_selection"] = raw
-    _launch_triton(
-        _copy_stable_topk_kernel,
-        (rows,),
-        merge_lengths,
-        stable_values,
-        stable_ids,
-        topk_values,
-        topk_group_ids,
-        GROUP_BUDGET=int(group_budget),
-        BLOCK_K=block_k,
-        num_warps=8,
-    )
+    if not direct_write:
+        _launch_triton(
+            _copy_stable_topk_kernel,
+            (rows,),
+            merge_lengths,
+            stable_values,
+            stable_ids,
+            topk_values,
+            topk_group_ids,
+            GROUP_BUDGET=int(group_budget),
+            BLOCK_K=block_k,
+            num_warps=8,
+        )
 
 
 def launch_expand_selected_groups(

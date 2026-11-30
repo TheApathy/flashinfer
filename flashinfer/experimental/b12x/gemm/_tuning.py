@@ -511,12 +511,34 @@ def knob_values(query):
     )
 
 
+def _cublas_canonical_config(query):
+    is_mxfp8 = query.recipe == "mxfp8"
+    return DenseGemmConfig(
+        backend="cublas",
+        tile_m=128,
+        tile_n=128,
+        tile_k=128,
+        load_path="tma",
+        swap_ab=False,
+        split_k_slices=1 if is_mxfp8 else None,
+        large_m_unroll=True if is_mxfp8 else None,
+        target_occupancy=None if (is_mxfp8 or query.output_mode != "provided") else 1,
+        programmatic_serialization=False,
+        evict_first=False,
+    )
+
+
 def _cublas_mxfp8_supported(query, device=None):
+    if query.recipe == "mxfp8":
+        alpha_ok = query.alpha_mode == "unit"
+    elif query.recipe == "nvfp4":
+        alpha_ok = query.alpha_mode in ("unit", "tensor")
+    else:
+        return False
     return (
-        query.recipe == "mxfp8"
+        alpha_ok
         and query.batch == 1
         and query.output_dtype == "bfloat16"
-        and query.alpha_mode == "unit"
         and not query.deterministic_output
         and not query.sfb_k_replicated
         and not query.overrides
@@ -537,6 +559,8 @@ def _use_default_cublas_mxfp8(query, device):
     if sm_count is None or sm_count > 64:
         return False
     plan_m = query.expected_m if query.expected_m is not None else query.max_rows
+    if query.recipe == "nvfp4":
+        return plan_m >= 1024
     return plan_m >= 4096 or (plan_m >= 2048 and query.in_features > query.out_features)
 
 
@@ -545,22 +569,9 @@ def validate_config(query, config, device):
         raise ValueError("dense GEMM requires a typed launch config")
     if config.backend == "cublas":
         if not _cublas_mxfp8_supported(query, device):
-            raise ValueError("cuBLAS MXFP8 requires eligible SM120/121 unit-alpha MXFP8 GEMM")
-        canonical = DenseGemmConfig(
-            backend="cublas",
-            tile_m=128,
-            tile_n=128,
-            tile_k=128,
-            load_path="tma",
-            swap_ab=False,
-            split_k_slices=1,
-            large_m_unroll=True,
-            target_occupancy=None,
-            programmatic_serialization=False,
-            evict_first=False,
-        )
-        if config != canonical:
-            raise ValueError("cuBLAS MXFP8 backend uses canonical launch metadata")
+            raise ValueError("cuBLAS backend requires eligible SM120/121 MXFP8 or NVFP4 GEMM")
+        if config != _cublas_canonical_config(query):
+            raise ValueError("cuBLAS backend uses canonical launch metadata")
         return
     for name, values in knob_values(query).items():
         value = getattr(config, name)
@@ -746,19 +757,7 @@ def default_config(query, device):
     from ._preparation import _default_lowering
 
     if _use_default_cublas_mxfp8(query, device):
-        return DenseGemmConfig(
-            backend="cublas",
-            tile_m=128,
-            tile_n=128,
-            tile_k=128,
-            load_path="tma",
-            swap_ab=False,
-            split_k_slices=1,
-            large_m_unroll=True,
-            target_occupancy=None,
-            programmatic_serialization=False,
-            evict_first=False,
-        )
+        return _cublas_canonical_config(query)
     p = _default_lowering(query, device)
     fp4 = query.recipe in ("nvfp4", "mxfp4")
     fp8 = query.recipe in ("mxfp8", "tensor_fp8", "block_fp8")
@@ -906,20 +905,22 @@ def _parameters(query, device):
         n_tiles = (query.out_features + p["tile_n"] - 1) // p["tile_n"]
         return n_tiles < 3 * sm_count
 
+    canonical_cublas = _cublas_canonical_config(query)
+
     def cublas_canonical(p):
         if p["backend"] != "cublas":
             return True
         return (
-            p["tile_m"] == 128
-            and p["tile_n"] == 128
-            and p["tile_k"] == 128
-            and p["load_path"] == "tma"
-            and not p["swap_ab"]
-            and p["split_k_slices"] == 1
-            and p["large_m_unroll"] is True
-            and p["target_occupancy"] is None
-            and not p["programmatic_serialization"]
-            and not p["evict_first"]
+            p["tile_m"] == canonical_cublas.tile_m
+            and p["tile_n"] == canonical_cublas.tile_n
+            and p["tile_k"] == canonical_cublas.tile_k
+            and p["load_path"] == canonical_cublas.load_path
+            and p["swap_ab"] == canonical_cublas.swap_ab
+            and p["split_k_slices"] == canonical_cublas.split_k_slices
+            and p["large_m_unroll"] is canonical_cublas.large_m_unroll
+            and p["target_occupancy"] == canonical_cublas.target_occupancy
+            and p["programmatic_serialization"] == canonical_cublas.programmatic_serialization
+            and p["evict_first"] == canonical_cublas.evict_first
         )
 
     constrained = not query.overrides and query.batch == 1

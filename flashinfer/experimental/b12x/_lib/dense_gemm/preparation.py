@@ -1038,6 +1038,7 @@ class _DenseExecutionState:
 class _CublasMxfp8ExecutionState:
     lowering: _DenseLowering
     device: torch.device
+    alpha_one: torch.Tensor | None = None
 
     def run(
         self,
@@ -1075,25 +1076,74 @@ class _CublasMxfp8ExecutionState:
             )
         r_pad = ((m + 127) // 128) * 128
         n_pad = ((p.n + 127) // 128) * 128
-        c_pad = (((p.k // 32) + 3) // 4) * 4
-
-        def _scale_2d(sf, rows_p):
-            sf_u8 = sf.view(torch.uint8)
-            if sf_u8.ndim == 6:
-                sf_u8 = sf_u8.permute(5, 2, 4, 0, 1, 3)
-            return sf_u8.reshape(rows_p, c_pad).view(torch.float8_e8m0fnu)
-
-        a2d = a.squeeze(-1)
-        b2d = b.squeeze(-1)
         out2d = out.squeeze(-1)
-        sfa2d = _scale_2d(sfa, r_pad)
-        sfb2d = _scale_2d(sfb, n_pad)
-        stream_int = cuda_stream_to_int(stream)
-        cur_stream = torch.cuda.current_stream(self.device)
-        if stream_int and stream_int != cur_stream.cuda_stream:
-            with torch.cuda.stream(
-                torch.cuda.ExternalStream(stream_int, device=self.device)
-            ):
+
+        if p.sf_vec_size == 16:
+            from torch.nn.functional import ScalingType, SwizzleType
+
+            c_pad = (((p.k // 16) + 3) // 4) * 4
+
+            def _scale_fp4(sf, rows_p):
+                sf_u8 = sf.view(torch.uint8)
+                if sf_u8.ndim == 6:
+                    sf_u8 = sf_u8.permute(5, 2, 4, 0, 1, 3)
+                return sf_u8.reshape(rows_p * c_pad).view(torch.float8_e4m3fn)
+
+            a2d = a.squeeze(-1).view(torch.float4_e2m1fn_x2)
+            b2d = b.squeeze(-1).view(torch.float4_e2m1fn_x2)
+            sfa_flat = _scale_fp4(sfa, r_pad)
+            sfb_flat = _scale_fp4(sfb, n_pad)
+            tb = self.alpha_one if self.alpha_one is not None else _cached_alpha_one(self.device)
+            if alpha is not None:
+                ta = alpha.reshape(1)
+                scale_a_list = [sfa_flat, ta]
+                scale_b_list = [sfb_flat, tb]
+                recipes = [
+                    int(ScalingType.BlockWise1x16.value),
+                    int(ScalingType.TensorWise.value),
+                ]
+                swizzles = [
+                    int(SwizzleType.SWIZZLE_32_4_4.value),
+                    int(SwizzleType.NO_SWIZZLE.value),
+                ]
+            else:
+                scale_a_list = [sfa_flat]
+                scale_b_list = [sfb_flat]
+                recipes = [int(ScalingType.BlockWise1x16.value)]
+                swizzles = [int(SwizzleType.SWIZZLE_32_4_4.value)]
+
+            def _launch():
+                torch.ops.aten._scaled_mm_v2.out(
+                    a2d,
+                    b2d.t(),
+                    scale_a_list,
+                    recipes,
+                    swizzles,
+                    scale_b_list,
+                    recipes,
+                    swizzles,
+                    None,
+                    out2d.dtype,
+                    [],
+                    False,
+                    out=out2d,
+                )
+
+        else:
+            c_pad = (((p.k // 32) + 3) // 4) * 4
+
+            def _scale_2d(sf, rows_p):
+                sf_u8 = sf.view(torch.uint8)
+                if sf_u8.ndim == 6:
+                    sf_u8 = sf_u8.permute(5, 2, 4, 0, 1, 3)
+                return sf_u8.reshape(rows_p, c_pad).view(torch.float8_e8m0fnu)
+
+            a2d = a.squeeze(-1)
+            b2d = b.squeeze(-1)
+            sfa2d = _scale_2d(sfa, r_pad)
+            sfb2d = _scale_2d(sfb, n_pad)
+
+            def _launch():
                 torch.ops.aten._scaled_mm.out(
                     a2d,
                     b2d.t(),
@@ -1105,24 +1155,26 @@ class _CublasMxfp8ExecutionState:
                     False,
                     out=out2d,
                 )
+
+        stream_int = cuda_stream_to_int(stream)
+        cur_stream = torch.cuda.current_stream(self.device)
+        if stream_int and stream_int != cur_stream.cuda_stream:
+            with torch.cuda.stream(
+                torch.cuda.ExternalStream(stream_int, device=self.device)
+            ):
+                _launch()
         else:
-            torch.ops.aten._scaled_mm.out(
-                a2d,
-                b2d.t(),
-                sfa2d,
-                sfb2d,
-                None,
-                None,
-                out2d.dtype,
-                False,
-                out=out2d,
-            )
+            _launch()
         return out
 
 
 def _materialize_dense(lowering, device):
     if lowering.cublas_mxfp8:
-        return _CublasMxfp8ExecutionState(lowering, device)
+        return _CublasMxfp8ExecutionState(
+            lowering,
+            device,
+            _cached_alpha_one(device) if lowering.sf_vec_size == 16 else None,
+        )
     programs = _compile_dense_lowering(lowering.to_dict(), device.index)
     return _DenseExecutionState(
         lowering,

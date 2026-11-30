@@ -851,10 +851,22 @@ def _scratch_layout(
     caps: Caps,
 ) -> tuple[_ScratchLayout, int, int, int, int, int]:
     workspace_q_rows = int(caps.max_q_rows)
+    score_limit_bytes = int(caps.score_workspace_bytes or _SCORE_WORKSPACE_LIMIT_BYTES)
+    max_groups = int(caps.max_groups)
+    # When a single row-chunk would force multiple score chunks across max_groups
+    # (incurring empty trailing score/topk/stabilize passes on shorter contexts),
+    # tile rows into >=512-row batches so each row runs in one score chunk.
+    if (
+        workspace_q_rows > 512
+        and max_groups <= _MAX_SCORE_CHUNK_GROUPS
+        and workspace_q_rows * max_groups * torch.float32.itemsize > score_limit_bytes
+    ):
+        fit_rows = score_limit_bytes // (max_groups * torch.float32.itemsize)
+        if fit_rows >= 512:
+            workspace_q_rows = min(workspace_q_rows, (fit_rows // 64) * 64)
     score_width_limit = max(
         1,
-        int(caps.score_workspace_bytes or _SCORE_WORKSPACE_LIMIT_BYTES)
-        // (workspace_q_rows * torch.float32.itemsize),
+        score_limit_bytes // (workspace_q_rows * torch.float32.itemsize),
     )
     score_width_limit = min(
         score_width_limit,
@@ -2830,6 +2842,7 @@ def _qsa_decode_impl(
                 block_n=block_n,
                 splits=splits,
                 direct_kv_warps=int(sparse_gqa_direct_kv_warps),
+                dense_prefix_limit=int(caps.budget) if int(caps.dcp_size) == 1 else 0,
                 _prepared=None if programs is None else programs.sparse,
             )
 
@@ -4311,6 +4324,9 @@ def _qsa_attention_op(
             block_n=block_n,
             splits=splits,
             direct_kv_warps=direct_kv_warps,
+            dense_prefix_limit=(
+                int(state.caps.budget) if int(state.caps.dcp_size) == 1 else 0
+            ),
             _prepared=(
                 state.programs.sparse_draft if draft_reuse else state.programs.sparse
             ),

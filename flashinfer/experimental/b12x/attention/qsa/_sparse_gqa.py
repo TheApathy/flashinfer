@@ -33,6 +33,156 @@ _FP8_TRITON_DIRECT_MIN_ROWS = 512
 
 
 @triton.jit
+def _qsa_fp8_dense_prefix_4q_kernel(
+    Q,
+    K,
+    V,
+    K_descale,
+    V_descale,
+    BlockTable,
+    ReqIds,
+    QueryPos,
+    Out,
+    softmax_scale,
+    num_cache_pages,
+    table_batch,
+    table_width,
+    STRIDE_Q_ROW,
+    STRIDE_Q_H: tl.constexpr,
+    STRIDE_K_P,
+    STRIDE_K_T,
+    STRIDE_K_H,
+    STRIDE_V_P,
+    STRIDE_V_T,
+    STRIDE_V_H,
+    STRIDE_BT_B,
+    STRIDE_OUT_ROW,
+    STRIDE_OUT_H: tl.constexpr,
+    SHARED_KV_STRIDES: tl.constexpr,
+    HAS_DESCALE: tl.constexpr,
+    PAGE_SHIFT: tl.constexpr,
+    PAGE_MASK: tl.constexpr,
+    HEADS_PER_KV: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    TILE_N: tl.constexpr,
+    DENSE_PREFIX_LIMIT: tl.constexpr,
+):
+    r0 = tl.program_id(0).to(tl.int64) * 4
+    kv_h = tl.program_id(1).to(tl.int64)
+    req0 = tl.load(ReqIds + r0).to(tl.int64)
+    req1 = tl.load(ReqIds + r0 + 1).to(tl.int64)
+    req2 = tl.load(ReqIds + r0 + 2).to(tl.int64)
+    req3 = tl.load(ReqIds + r0 + 3).to(tl.int64)
+    qp0 = tl.load(QueryPos + r0).to(tl.int64)
+    qp1 = tl.load(QueryPos + r0 + 1).to(tl.int64)
+    qp2 = tl.load(QueryPos + r0 + 2).to(tl.int64)
+    qp3 = tl.load(QueryPos + r0 + 3).to(tl.int64)
+    ok = (
+        (req0 >= 0)
+        & (req0 < table_batch)
+        & (req1 == req0)
+        & (req2 == req0)
+        & (req3 == req0)
+        & (qp0 >= 0)
+        & (qp0 < DENSE_PREFIX_LIMIT)
+        & (qp1 >= 0)
+        & (qp1 < DENSE_PREFIX_LIMIT)
+        & (qp2 >= 0)
+        & (qp2 < DENSE_PREFIX_LIMIT)
+        & (qp3 >= 0)
+        & (qp3 < DENSE_PREFIX_LIMIT)
+    )
+    if not ok:
+        return
+
+    k_scale = tl.load(K_descale) if HAS_DESCALE else 1.0
+    v_scale = tl.load(V_descale) if HAS_DESCALE else 1.0
+    offs_m = tl.arange(0, 32)
+    r_local = (offs_m // 8).to(tl.int64)
+    h_local = (offs_m % 8).to(tl.int64)
+    offs_d = tl.arange(0, HEAD_DIM)
+    offs_n = tl.arange(0, TILE_N)
+
+    q_ptrs = (
+        Q
+        + (r0 + r_local)[:, None] * STRIDE_Q_ROW
+        + (kv_h * HEADS_PER_KV + h_local)[:, None] * STRIDE_Q_H
+        + offs_d[None, :]
+    )
+    q_f32 = tl.load(q_ptrs).to(tl.float32)
+    q_max = tl.max(tl.abs(q_f32), axis=1)
+    q_scale = tl.maximum(q_max, 1e-6) * (1.0 / 256.0)
+    q_fp8 = (q_f32 / q_scale[:, None]).to(tl.float8e4nv)
+    qk_scale = q_scale * (softmax_scale * k_scale * 1.4426950408889634)
+
+    q_pos_m = tl.where(
+        r_local == 0,
+        qp0,
+        tl.where(r_local == 1, qp1, tl.where(r_local == 2, qp2, qp3)),
+    )
+    q_pos_max = tl.maximum(tl.maximum(qp0, qp1), tl.maximum(qp2, qp3))
+
+    m_i = tl.full((32,), -1.0e20, dtype=tl.float32)
+    l_i = tl.zeros((32,), dtype=tl.float32)
+    acc = tl.zeros((32, HEAD_DIM), dtype=tl.float32)
+
+    bt_row = BlockTable + req0 * STRIDE_BT_B
+    k_h_off = kv_h * STRIDE_K_H
+    v_h_off = kv_h * STRIDE_V_H
+    n_iters = (q_pos_max + TILE_N) // TILE_N
+    for ti in range(0, n_iters):
+        pos = ti * TILE_N + offs_n
+        in_range = pos <= q_pos_max
+        page_idx = pos >> PAGE_SHIFT
+        tok_in_page = pos & PAGE_MASK
+        in_table = in_range & (page_idx < table_width)
+        phys_page = tl.load(
+            bt_row + tl.where(in_table, page_idx, 0), mask=in_table, other=-1
+        ).to(tl.int64)
+        kv_valid = in_table & (phys_page >= 0) & (phys_page < num_cache_pages)
+        safe_phys = tl.where(kv_valid, phys_page, 0)
+        safe_tok = tl.where(kv_valid, tok_in_page, 0)
+        k_base = safe_phys * STRIDE_K_P + safe_tok * STRIDE_K_T + k_h_off
+        k = tl.load(
+            K + k_base[:, None] + offs_d[None, :],
+            mask=kv_valid[:, None],
+            other=0.0,
+        )
+        if SHARED_KV_STRIDES:
+            v_base = k_base
+        else:
+            v_base = safe_phys * STRIDE_V_P + safe_tok * STRIDE_V_T + v_h_off
+        v = tl.load(
+            V + v_base[:, None] + offs_d[None, :],
+            mask=kv_valid[:, None],
+            other=0.0,
+        )
+        s = tl.dot(q_fp8, tl.trans(k), out_dtype=tl.float32) * qk_scale[:, None]
+        causal = kv_valid[None, :] & (pos[None, :] <= q_pos_m[:, None])
+        s = tl.where(causal, s, -1.0e20)
+        m_ij = tl.maximum(m_i, tl.max(s, axis=1))
+        alpha = tl.math.exp2(m_i - m_ij)
+        p = tl.where(causal, tl.math.exp2(s - m_ij[:, None]), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None]
+        p_fp8 = (p * 256.0).to(tl.float8e4nv)
+        acc = tl.dot(p_fp8, v, acc, out_dtype=tl.float32)
+        m_i = m_ij
+
+    inv_l = tl.where(
+        l_i > 0.0, (v_scale * (1.0 / 256.0)) / tl.maximum(l_i, 1.0e-20), 0.0
+    )
+    out = (acc * inv_l[:, None]).to(tl.bfloat16)
+    o_ptrs = (
+        Out
+        + (r0 + r_local)[:, None] * STRIDE_OUT_ROW
+        + (kv_h * HEADS_PER_KV + h_local)[:, None] * STRIDE_OUT_H
+        + offs_d[None, :]
+    )
+    tl.store(o_ptrs, out)
+
+
+@triton.jit
 def _qsa_fp8_direct_triton_kernel(
     Q,
     K,
@@ -49,6 +199,7 @@ def _qsa_fp8_direct_triton_kernel(
     num_cache_pages,
     table_batch,
     table_width,
+    total_rows,
     STRIDE_Q_ROW,
     STRIDE_Q_H: tl.constexpr,
     STRIDE_K_P,
@@ -71,9 +222,35 @@ def _qsa_fp8_direct_triton_kernel(
     HEAD_DIM: tl.constexpr,
     SEL_WIDTH: tl.constexpr,
     TILE_N: tl.constexpr,
+    DENSE_PREFIX_LIMIT: tl.constexpr,
+    SKIP_4Q_PREFIX: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     kv_h = tl.program_id(1).to(tl.int64)
+    if SKIP_4Q_PREFIX:
+        r0 = (row // 4) * 4
+        if r0 + 3 < total_rows:
+            req0 = tl.load(ReqIds + r0).to(tl.int64)
+            qp0 = tl.load(QueryPos + r0).to(tl.int64)
+            if (req0 >= 0) & (req0 < table_batch) & (qp0 >= 0) & (qp0 < DENSE_PREFIX_LIMIT):
+                req1 = tl.load(ReqIds + r0 + 1).to(tl.int64)
+                req2 = tl.load(ReqIds + r0 + 2).to(tl.int64)
+                req3 = tl.load(ReqIds + r0 + 3).to(tl.int64)
+                qp1 = tl.load(QueryPos + r0 + 1).to(tl.int64)
+                qp2 = tl.load(QueryPos + r0 + 2).to(tl.int64)
+                qp3 = tl.load(QueryPos + r0 + 3).to(tl.int64)
+                if (
+                    (req1 == req0)
+                    & (req2 == req0)
+                    & (req3 == req0)
+                    & (qp1 >= 0)
+                    & (qp1 < DENSE_PREFIX_LIMIT)
+                    & (qp2 >= 0)
+                    & (qp2 < DENSE_PREFIX_LIMIT)
+                    & (qp3 >= 0)
+                    & (qp3 < DENSE_PREFIX_LIMIT)
+                ):
+                    return
     req = tl.load(ReqIds + row).to(tl.int64)
     offs_m = tl.arange(0, 16)
     offs_d = tl.arange(0, HEAD_DIM)
@@ -109,7 +286,7 @@ def _qsa_fp8_direct_triton_kernel(
     q_fp8 = (q_f32 / q_scale[:, None]).to(tl.float8e4nv)
     qk_scale = q_scale * (softmax_scale * k_scale * 1.4426950408889634)
 
-    m_i = tl.full((16,), -float("inf"), dtype=tl.float32)
+    m_i = tl.full((16,), -1.0e20, dtype=tl.float32)
     l_i = tl.zeros((16,), dtype=tl.float32)
     acc = tl.zeros((16, HEAD_DIM), dtype=tl.float32)
 
@@ -119,14 +296,11 @@ def _qsa_fp8_direct_triton_kernel(
     q_pos = tl.load(QueryPos + row).to(tl.int64)
     k_h_off = kv_h * STRIDE_K_H
     v_h_off = kv_h * STRIDE_V_H
-    for t in range(0, SEL_WIDTH, TILE_N):
-        pos = tl.load(
-            sel_row + t + offs_n,
-            mask=(t + offs_n) < SEL_WIDTH,
-            other=-1,
-        ).to(tl.int64)
-        valid = (pos >= 0) & (pos <= q_pos)
-        if tl.sum(valid.to(tl.int32)) > 0:
+    if DENSE_PREFIX_LIMIT > 0 and q_pos < DENSE_PREFIX_LIMIT:
+        n_iters = (q_pos + TILE_N) // TILE_N
+        for ti in range(0, n_iters):
+            pos = ti * TILE_N + offs_n
+            valid = (pos >= 0) & (pos <= q_pos)
             safe_pos = tl.where(valid, pos, 0)
             page_idx = safe_pos >> PAGE_SHIFT
             tok_in_page = safe_pos & PAGE_MASK
@@ -144,13 +318,6 @@ def _qsa_fp8_direct_triton_kernel(
                 mask=valid[:, None],
                 other=0.0,
             )
-            s = tl.dot(q_fp8, tl.trans(k), out_dtype=tl.float32) * qk_scale[:, None]
-            s = tl.where(valid[None, :], s, -float("inf"))
-            m_ij = tl.maximum(m_i, tl.max(s, axis=1))
-            alpha = tl.math.exp2(tl.where(m_i == -float("inf"), -1e30, m_i - m_ij))
-            p = tl.math.exp2(s - m_ij[:, None])
-            l_i = l_i * alpha + tl.sum(p, axis=1)
-            acc = acc * alpha[:, None]
             if SHARED_KV_STRIDES:
                 v_base = k_base
             else:
@@ -160,11 +327,63 @@ def _qsa_fp8_direct_triton_kernel(
                 mask=valid[:, None],
                 other=0.0,
             )
+            s = tl.dot(q_fp8, tl.trans(k), out_dtype=tl.float32) * qk_scale[:, None]
+            s = tl.where(valid[None, :], s, -1.0e20)
+            m_ij = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.math.exp2(m_i - m_ij)
+            p = tl.where(valid[None, :], tl.math.exp2(s - m_ij[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None]
+            p_fp8 = (p * 256.0).to(tl.float8e4nv)
+            acc = tl.dot(p_fp8, v, acc, out_dtype=tl.float32)
+            m_i = m_ij
+    else:
+        for t in range(0, SEL_WIDTH, TILE_N):
+            pos = tl.load(
+                sel_row + t + offs_n,
+                mask=(t + offs_n) < SEL_WIDTH,
+                other=-1,
+                eviction_policy="evict_first",
+            ).to(tl.int64)
+            valid = (pos >= 0) & (pos <= q_pos)
+            safe_pos = tl.where(valid, pos, 0)
+            page_idx = safe_pos >> PAGE_SHIFT
+            tok_in_page = safe_pos & PAGE_MASK
+            in_table = valid & (page_idx < table_width)
+            safe_page_idx = tl.where(in_table, page_idx, 0)
+            phys_page = tl.load(
+                bt_row + safe_page_idx, mask=in_table, other=-1
+            ).to(tl.int64)
+            valid = in_table & (phys_page >= 0) & (phys_page < num_cache_pages)
+            safe_phys = tl.where(valid, phys_page, 0)
+            safe_tok = tl.where(valid, tok_in_page, 0)
+            k_base = safe_phys * STRIDE_K_P + safe_tok * STRIDE_K_T + k_h_off
+            k = tl.load(
+                K + k_base[:, None] + offs_d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+            if SHARED_KV_STRIDES:
+                v_base = k_base
+            else:
+                v_base = safe_phys * STRIDE_V_P + safe_tok * STRIDE_V_T + v_h_off
+            v = tl.load(
+                V + v_base[:, None] + offs_d[None, :],
+                mask=valid[:, None],
+                other=0.0,
+            )
+            s = tl.dot(q_fp8, tl.trans(k), out_dtype=tl.float32) * qk_scale[:, None]
+            s = tl.where(valid[None, :], s, -1.0e20)
+            m_ij = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.math.exp2(m_i - m_ij)
+            p = tl.where(valid[None, :], tl.math.exp2(s - m_ij[:, None]), 0.0)
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            acc = acc * alpha[:, None]
             p_fp8 = (p * 256.0).to(tl.float8e4nv)
             acc = tl.dot(p_fp8, v, acc, out_dtype=tl.float32)
             m_i = m_ij
 
-    inv_l = tl.where(l_i > 0.0, (v_scale * (1.0 / 256.0)) / l_i, 0.0)
+    inv_l = tl.where(l_i > 0.0, (v_scale * (1.0 / 256.0)) / tl.maximum(l_i, 1.0e-20), 0.0)
     out = (acc * inv_l[:, None]).to(tl.bfloat16)
     if HAS_GATE:
         g_ptrs = Gate + row * STRIDE_GATE_ROW + (kv_h * HEADS_PER_KV + offs_m)
@@ -230,6 +449,7 @@ def _launch_fp8_triton_direct(
     output_gate: torch.Tensor | None,
     softmax_scale: float,
     rows: int,
+    dense_prefix_limit: int = 0,
 ) -> None:
     kv_heads = int(key_cache.shape[2])
     heads_per_kv = int(query.shape[1]) // kv_heads
@@ -245,7 +465,46 @@ def _launch_fp8_triton_direct(
     gate_stride = int(output_gate.stride(0)) if has_gate else 0
     k_desc = k_descale if has_descale else query
     v_desc = v_descale if has_descale else query
+    prefix_limit = int(dense_prefix_limit)
+    use_4q_prefix = prefix_limit > 0 and heads_per_kv == 8 and not has_gate and rows >= 4
     with torch.cuda.device(query.device):
+        if use_4q_prefix:
+            _qsa_fp8_dense_prefix_4q_kernel[(rows // 4, kv_heads)](
+                query,
+                key_cache,
+                value_cache,
+                k_desc,
+                v_desc,
+                block_table,
+                request_ids,
+                query_positions,
+                output,
+                float(softmax_scale),
+                int(key_cache.shape[0]),
+                int(block_table.shape[0]),
+                int(block_table.shape[1]),
+                int(query.stride(0)),
+                int(query.stride(1)),
+                int(key_cache.stride(0)),
+                int(key_cache.stride(1)),
+                int(key_cache.stride(2)),
+                int(value_cache.stride(0)),
+                int(value_cache.stride(1)),
+                int(value_cache.stride(2)),
+                int(block_table.stride(0)),
+                int(output.stride(0)),
+                int(output.stride(1)),
+                SHARED_KV_STRIDES=shared_kv,
+                HAS_DESCALE=has_descale,
+                PAGE_SHIFT=page_shift,
+                PAGE_MASK=page_mask,
+                HEADS_PER_KV=heads_per_kv,
+                HEAD_DIM=256,
+                TILE_N=64,
+                DENSE_PREFIX_LIMIT=prefix_limit,
+                num_warps=4,
+                num_stages=1,
+            )
         _qsa_fp8_direct_triton_kernel[(rows, kv_heads)](
             query,
             key_cache,
@@ -262,6 +521,7 @@ def _launch_fp8_triton_direct(
             int(key_cache.shape[0]),
             int(block_table.shape[0]),
             int(block_table.shape[1]),
+            int(rows),
             int(query.stride(0)),
             int(query.stride(1)),
             int(key_cache.stride(0)),
@@ -284,8 +544,10 @@ def _launch_fp8_triton_direct(
             HEAD_DIM=256,
             SEL_WIDTH=sel_width,
             TILE_N=64,
+            DENSE_PREFIX_LIMIT=prefix_limit,
+            SKIP_4Q_PREFIX=use_4q_prefix,
             num_warps=2,
-            num_stages=3,
+            num_stages=1,
         )
 
 
@@ -557,6 +819,7 @@ def launch_sparse_paged_gqa(
     block_n: int,
     splits: int,
     direct_kv_warps: int = 2,
+    dense_prefix_limit: int = 0,
     _prepared: dict[str, object] | None = None,
 ) -> torch.Tensor:
     """Launch the allocation-free CuTe Qwen sparse GQA into ``output``."""
@@ -649,6 +912,7 @@ def launch_sparse_paged_gqa(
                 output_gate=output_gate,
                 softmax_scale=softmax_scale,
                 rows=rows,
+                dense_prefix_limit=dense_prefix_limit,
             )
             return output[:rows]
         from ..paged._selected_forward import (
@@ -753,6 +1017,7 @@ def launch_sparse_paged_gqa(
                 output_gate=output_gate,
                 softmax_scale=softmax_scale,
                 rows=rows,
+                dense_prefix_limit=dense_prefix_limit,
             )
             return output[:rows]
         from ..paged._selected_forward import launch_selected_paged_gqa_direct
