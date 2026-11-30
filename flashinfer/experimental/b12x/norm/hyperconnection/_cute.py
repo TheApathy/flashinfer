@@ -1195,6 +1195,7 @@ class _PackedCombineNormNVFP4:
         fp32_weight: bool = True,
         threads: int = 320,
         global_scale: float = 2.0,
+        do_combine: bool = True,
     ) -> None:
         self.streams = int(streams)
         self.hidden_size = int(hidden_size)
@@ -1203,6 +1204,7 @@ class _PackedCombineNormNVFP4:
         self.threads = int(threads)
         self.warps = self.threads // 32
         self.global_scale = float(global_scale)
+        self.do_combine = bool(do_combine)
         if self.hidden_size != self.threads * self._PACK_ELEMENTS:
             raise ValueError(
                 "packed NVFP4 combine_norm requires hidden_size == threads * 8"
@@ -1269,16 +1271,17 @@ class _PackedCombineNormNVFP4:
             byte_alignment=16,
         )
 
-        blk_words = ld_global_cs_v4_u32(
-            Int64(block_output.toint())
-            + tok_i * Int64(self.hidden_size * 2)
-            + byte_off
-        )
         out_f = cute.make_rmem_tensor((8,), Float32)
-        for word in cutlass.range_constexpr(4):
-            lo, hi = bfloat2_to_float2_scaled(blk_words[word], Float32(1.0))
-            out_f[word * 2] = lo
-            out_f[word * 2 + 1] = hi
+        if cutlass.const_expr(self.do_combine):
+            blk_words = ld_global_cs_v4_u32(
+                Int64(block_output.toint())
+                + tok_i * Int64(self.hidden_size * 2)
+                + byte_off
+            )
+            for word in cutlass.range_constexpr(4):
+                lo, hi = bfloat2_to_float2_scaled(blk_words[word], Float32(1.0))
+                out_f[word * 2] = lo
+                out_f[word * 2 + 1] = hi
 
         tok_bytes = tok_i * Int64(self.streams * self.hidden_size * 2)
         tok_fp4_bytes = tok_i * Int64(self.streams * self.hidden_size // 2)
@@ -1292,35 +1295,42 @@ class _PackedCombineNormNVFP4:
         k_tiles = Int32((self.streams * self.hidden_size // 16) // 4)
 
         for s in cutlass.range_constexpr(self.streams):
-            logit = Float32(logits[tok_i * logits_stride + Int64(s)]) / Float32(
-                self.streams
-            )
-            scale = Float32(2.0) * _sigmoid(logit)
             stream_bytes = tok_bytes + Int64(s * self.hidden_size * 2)
             st_words = ld_global_cs_v4_u32(
                 Int64(state.toint()) + stream_bytes + byte_off
             )
-            comb_words = cute.make_rmem_tensor((4,), Uint32)
             rounded = cute.make_rmem_tensor((8,), Float32)
             sq = Float32(0.0)
-            for word in cutlass.range_constexpr(4):
-                slo, shi = bfloat2_to_float2_scaled(st_words[word], Float32(1.0))
-                cw = pack_f32x2_to_bfloat2(
-                    slo + scale * out_f[word * 2],
-                    shi + scale * out_f[word * 2 + 1],
+            if cutlass.const_expr(self.do_combine):
+                logit = Float32(logits[tok_i * logits_stride + Int64(s)]) / Float32(
+                    self.streams
                 )
-                comb_words[word] = cw
-                vlo, vhi = bfloat2_to_float2_scaled(cw, Float32(1.0))
-                rounded[word * 2] = vlo
-                rounded[word * 2 + 1] = vhi
-                sq += vlo * vlo + vhi * vhi
-            st_global_cs_v4_u32(
-                Int64(combined.toint()) + stream_bytes + byte_off,
-                comb_words[0],
-                comb_words[1],
-                comb_words[2],
-                comb_words[3],
-            )
+                scale = Float32(2.0) * _sigmoid(logit)
+                comb_words = cute.make_rmem_tensor((4,), Uint32)
+                for word in cutlass.range_constexpr(4):
+                    slo, shi = bfloat2_to_float2_scaled(st_words[word], Float32(1.0))
+                    cw = pack_f32x2_to_bfloat2(
+                        slo + scale * out_f[word * 2],
+                        shi + scale * out_f[word * 2 + 1],
+                    )
+                    comb_words[word] = cw
+                    vlo, vhi = bfloat2_to_float2_scaled(cw, Float32(1.0))
+                    rounded[word * 2] = vlo
+                    rounded[word * 2 + 1] = vhi
+                    sq += vlo * vlo + vhi * vhi
+                st_global_cs_v4_u32(
+                    Int64(combined.toint()) + stream_bytes + byte_off,
+                    comb_words[0],
+                    comb_words[1],
+                    comb_words[2],
+                    comb_words[3],
+                )
+            else:
+                for word in cutlass.range_constexpr(4):
+                    vlo, vhi = bfloat2_to_float2_scaled(st_words[word], Float32(1.0))
+                    rounded[word * 2] = vlo
+                    rounded[word * 2 + 1] = vhi
+                    sq += vlo * vlo + vhi * vhi
             total_sq = _block_sum(sq, reduction)
             inv_rms = cute.math.rsqrt(
                 total_sq / Float32(self.hidden_size) + eps, fastmath=True
@@ -1778,6 +1788,55 @@ def combine_norm_nvfp4(
     )
 
 
+def grouped_rmsnorm_nvfp4(
+    state: torch.Tensor,
+    weight: torch.Tensor,
+    normalized_nvfp4: torch.Tensor,
+    norm_scales: torch.Tensor,
+    *,
+    eps: float,
+    streams: int,
+    hidden_size: int,
+    zero_centered: bool = False,
+    global_scale: float = 2.0,
+) -> None:
+    tokens = int(state.shape[0])
+    threads = int(hidden_size) // _PackedCombineNormNVFP4._PACK_ELEMENTS
+    key = (
+        "grouped_rmsnorm_packed_nvfp4",
+        int(streams),
+        int(hidden_size),
+        str(weight.dtype),
+        bool(zero_centered),
+        threads,
+        float(global_scale),
+    )
+    _run(
+        key,
+        _PackedCombineNormNVFP4(
+            streams,
+            hidden_size,
+            zero_centered=zero_centered,
+            fp32_weight=weight.dtype == torch.float32,
+            threads=threads,
+            global_scale=global_scale,
+            do_combine=False,
+        ),
+        (
+            state,
+            state,
+            state,
+            weight,
+            state,
+            normalized_nvfp4,
+            norm_scales,
+        ),
+        eps=eps,
+        runtime_ints=(tokens,),
+        runtime_int64s=(0,),
+    )
+
+
 def engram_mix(
     state: torch.Tensor,
     projected_kv: torch.Tensor,
@@ -1852,5 +1911,6 @@ __all__ = [
     "engram_mix",
     "gate_mean",
     "grouped_rmsnorm",
+    "grouped_rmsnorm_nvfp4",
     "scaled_silu",
 ]

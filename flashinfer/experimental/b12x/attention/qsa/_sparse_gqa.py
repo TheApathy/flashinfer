@@ -195,6 +195,7 @@ def _qsa_fp8_direct_triton_kernel(
     QueryPos,
     Out,
     Gate,
+    BlockMode,
     softmax_scale,
     num_cache_pages,
     table_batch,
@@ -224,9 +225,14 @@ def _qsa_fp8_direct_triton_kernel(
     TILE_N: tl.constexpr,
     DENSE_PREFIX_LIMIT: tl.constexpr,
     SKIP_4Q_PREFIX: tl.constexpr,
+    SKIP_4Q_MODE: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     kv_h = tl.program_id(1).to(tl.int64)
+    if SKIP_4Q_MODE:
+        if row < (total_rows // 4) * 4:
+            if tl.load(BlockMode + (row >> 2)) != 0:
+                return
     if SKIP_4Q_PREFIX:
         r0 = (row // 4) * 4
         if r0 + 3 < total_rows:
@@ -450,6 +456,13 @@ def _launch_fp8_triton_direct(
     softmax_scale: float,
     rows: int,
     dense_prefix_limit: int = 0,
+    topk_group_ids: torch.Tensor | None = None,
+    union_workspace: torch.Tensor | None = None,
+    out_nvfp4_val: torch.Tensor | None = None,
+    out_nvfp4_scale: torch.Tensor | None = None,
+    out_nvfp4_gscale: torch.Tensor | None = None,
+    skip_fallback: bool = False,
+    _prepared: dict[str, object] | None = None,
 ) -> None:
     kv_heads = int(key_cache.shape[2])
     heads_per_kv = int(query.shape[1]) // kv_heads
@@ -466,6 +479,98 @@ def _launch_fp8_triton_direct(
     k_desc = k_descale if has_descale else query
     v_desc = v_descale if has_descale else query
     prefix_limit = int(dense_prefix_limit)
+    use_cute_4q = False
+    if (
+        topk_group_ids is not None
+        and union_workspace is not None
+        and rows >= 256
+        and shared_kv
+        and sel_groups == 1
+        and page_size >= 4
+        and int(key_cache.stride(0)) % 256 == 0
+        and int(key_cache.stride(1)) % 256 == 0
+    ):
+        from ._sparse_gqa_fp8_cute import launch_fp8_cute_4q, union_workspace_bytes
+
+        needed = union_workspace_bytes(rows // 4, int(topk_group_ids.shape[1]) * 4 + 8)
+        if union_workspace.nbytes >= needed:
+            use_cute_4q = True
+    if use_cute_4q:
+        from ._sparse_gqa_fp8_cute import launch_fp8_cute_4q
+
+        attn_key = "fp8_4q_attn_gate_nvfp4" if out_nvfp4_val is not None else "fp8_4q_attn"
+        block_mode = launch_fp8_cute_4q(
+            query=query,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            k_descale=k_descale,
+            v_descale=v_descale,
+            block_table=block_table,
+            request_ids=request_ids,
+            query_positions=query_positions,
+            topk_group_ids=topk_group_ids,
+            union_workspace=union_workspace,
+            output=output,
+            softmax_scale=softmax_scale,
+            rows=rows,
+            dense_prefix_limit=prefix_limit,
+            output_gate=output_gate,
+            out_nvfp4_val=out_nvfp4_val,
+            out_nvfp4_scale=out_nvfp4_scale,
+            out_nvfp4_gscale=out_nvfp4_gscale,
+            prepared_union=None if _prepared is None else _prepared.get("fp8_4q_union"),
+            prepared_attn=None if _prepared is None else _prepared.get(attn_key),
+        )
+        if skip_fallback or out_nvfp4_val is not None:
+            return
+        with torch.cuda.device(query.device):
+            _qsa_fp8_direct_triton_kernel[(rows, kv_heads)](
+                query,
+                key_cache,
+                value_cache,
+                k_desc,
+                v_desc,
+                block_table,
+                request_ids,
+                selected_positions,
+                query_positions,
+                output,
+                gate_tensor,
+                block_mode,
+                float(softmax_scale),
+                int(key_cache.shape[0]),
+                int(block_table.shape[0]),
+                int(block_table.shape[1]),
+                int(rows),
+                int(query.stride(0)),
+                int(query.stride(1)),
+                int(key_cache.stride(0)),
+                int(key_cache.stride(1)),
+                int(key_cache.stride(2)),
+                int(value_cache.stride(0)),
+                int(value_cache.stride(1)),
+                int(value_cache.stride(2)),
+                int(block_table.stride(0)),
+                int(output.stride(0)),
+                int(output.stride(1)),
+                gate_stride,
+                SHARED_KV_STRIDES=shared_kv,
+                HAS_DESCALE=has_descale,
+                HAS_GATE=has_gate,
+                SEL_GROUPS=sel_groups,
+                PAGE_SHIFT=page_shift,
+                PAGE_MASK=page_mask,
+                HEADS_PER_KV=heads_per_kv,
+                HEAD_DIM=256,
+                SEL_WIDTH=sel_width,
+                TILE_N=64,
+                DENSE_PREFIX_LIMIT=prefix_limit,
+                SKIP_4Q_PREFIX=False,
+                SKIP_4Q_MODE=True,
+                num_warps=2,
+                num_stages=1,
+            )
+        return
     use_4q_prefix = prefix_limit > 0 and heads_per_kv == 8 and not has_gate and rows >= 4
     with torch.cuda.device(query.device):
         if use_4q_prefix:
@@ -517,6 +622,7 @@ def _launch_fp8_triton_direct(
             query_positions,
             output,
             gate_tensor,
+            selected_positions,
             float(softmax_scale),
             int(key_cache.shape[0]),
             int(block_table.shape[0]),
@@ -546,6 +652,7 @@ def _launch_fp8_triton_direct(
             TILE_N=64,
             DENSE_PREFIX_LIMIT=prefix_limit,
             SKIP_4Q_PREFIX=use_4q_prefix,
+            SKIP_4Q_MODE=False,
             num_warps=2,
             num_stages=1,
         )
@@ -575,6 +682,7 @@ def _validate_launch(
     block_n: int,
     splits: int,
     output_gate: torch.Tensor | None = None,
+    elementwise_gate: bool = False,
 ) -> tuple[int, int, int]:
     if not query.is_cuda:
         raise ValueError("QSA sparse GQA requires CUDA tensors")
@@ -583,8 +691,20 @@ def _validate_launch(
 
     if query.ndim != 3:
         raise ValueError("query must have shape [rows, q_heads, head_dim]")
-    _output_gate_stride(output_gate, query)
     rows, q_heads, head_dim = map(int, query.shape)
+    if elementwise_gate and output_gate is not None:
+        if (
+            output_gate.ndim != 2
+            or tuple(output_gate.shape) != (rows, q_heads * head_dim)
+            or output_gate.dtype != torch.bfloat16
+            or output_gate.device != device
+            or int(output_gate.stride(1)) != 1
+        ):
+            raise ValueError(
+                "elementwise output_gate must be BF16 [rows, q_heads * head_dim] with unit inner stride"
+            )
+    else:
+        _output_gate_stride(output_gate, query)
     if rows <= 0:
         raise ValueError("query must contain at least one active row")
     if query.dtype != torch.bfloat16:
@@ -746,6 +866,7 @@ def compile_sparse_paged_gqa(
     direct_kv_warps: int,
     return_lse: bool = False,
     output_gate: torch.Tensor | None = None,
+    fused_gate_nvfp4: bool = False,
 ) -> dict[str, object]:
     """Compile both legal QSA sparse-GQA ABIs and retain their raw carriers."""
     from ..paged._selected_forward import _compile, launch_sparse_gqa_merge
@@ -796,6 +917,57 @@ def compile_sparse_paged_gqa(
         rows=int(query.shape[0]),
         splits=1,
     )
+    if (
+        not return_lse
+        and key_cache.dtype == torch.float8_e4m3fn
+        and int(query.shape[2]) == 256
+        and query.is_cuda
+        and torch.cuda.get_device_capability(query.device) in ((12, 0), (12, 1))
+    ):
+        kv_heads = int(key_cache.shape[2])
+        q_heads = int(query.shape[1])
+        page_size = int(key_cache.shape[1])
+        sel_w = int(selected_positions.shape[-1])
+        group_budget = (sel_w - 3) // 4
+        if (
+            kv_heads > 0
+            and q_heads % kv_heads == 0
+            and q_heads // kv_heads <= 16
+            and page_size >= 4
+            and (page_size & (page_size - 1)) == 0
+            and group_budget in (512, 2048)
+        ):
+            from ._sparse_gqa_fp8_cute import compile_fp8_cute_4q
+
+            dev_idx = query.device.index
+            if dev_idx is None:
+                dev_idx = torch.cuda.current_device()
+            union_raw, attn_raw = compile_fp8_cute_4q(
+                device_ordinal=dev_idx,
+                heads_per_kv=q_heads // kv_heads,
+                kv_heads=kv_heads,
+                head_dim=256,
+                page_shift=page_size.bit_length() - 1,
+                group_budget=group_budget,
+                req_is_i64=request_ids.dtype == torch.int64,
+                has_descale=True,
+                epilogue_mode="gate_bf16" if output_gate is not None else "bf16",
+            )
+            result["fp8_4q_union"] = union_raw
+            result["fp8_4q_attn"] = attn_raw
+            if output_gate is None and (q_heads * 256) % 64 == 0:
+                _, attn_nvfp4_raw = compile_fp8_cute_4q(
+                    device_ordinal=dev_idx,
+                    heads_per_kv=q_heads // kv_heads,
+                    kv_heads=kv_heads,
+                    head_dim=256,
+                    page_shift=page_size.bit_length() - 1,
+                    group_budget=group_budget,
+                    req_is_i64=request_ids.dtype == torch.int64,
+                    has_descale=True,
+                    epilogue_mode="gate_nvfp4",
+                )
+                result["fp8_4q_attn_gate_nvfp4"] = attn_nvfp4_raw
     return result
 
 
@@ -820,6 +992,12 @@ def launch_sparse_paged_gqa(
     splits: int,
     direct_kv_warps: int = 2,
     dense_prefix_limit: int = 0,
+    topk_group_ids: torch.Tensor | None = None,
+    union_workspace: torch.Tensor | None = None,
+    out_nvfp4_val: torch.Tensor | None = None,
+    out_nvfp4_scale: torch.Tensor | None = None,
+    out_nvfp4_gscale: torch.Tensor | None = None,
+    skip_fallback: bool = False,
     _prepared: dict[str, object] | None = None,
 ) -> torch.Tensor:
     """Launch the allocation-free CuTe Qwen sparse GQA into ``output``."""
@@ -867,6 +1045,7 @@ def launch_sparse_paged_gqa(
         output=output,
         output_lse=output_lse,
         output_gate=output_gate,
+        elementwise_gate=out_nvfp4_val is not None,
         partial_output=partial_output,
         partial_lse=partial_lse,
         softmax_scale=softmax_scale,
@@ -913,6 +1092,13 @@ def launch_sparse_paged_gqa(
                 softmax_scale=softmax_scale,
                 rows=rows,
                 dense_prefix_limit=dense_prefix_limit,
+                topk_group_ids=topk_group_ids,
+                union_workspace=union_workspace,
+                out_nvfp4_val=out_nvfp4_val,
+                out_nvfp4_scale=out_nvfp4_scale,
+                out_nvfp4_gscale=out_nvfp4_gscale,
+                skip_fallback=skip_fallback,
+                _prepared=_prepared,
             )
             return output[:rows]
         from ..paged._selected_forward import (
@@ -1018,6 +1204,13 @@ def launch_sparse_paged_gqa(
                 softmax_scale=softmax_scale,
                 rows=rows,
                 dense_prefix_limit=dense_prefix_limit,
+                topk_group_ids=topk_group_ids,
+                union_workspace=union_workspace,
+                out_nvfp4_val=out_nvfp4_val,
+                out_nvfp4_scale=out_nvfp4_scale,
+                out_nvfp4_gscale=out_nvfp4_gscale,
+                skip_fallback=skip_fallback,
+                _prepared=_prepared,
             )
             return output[:rows]
         from ..paged._selected_forward import launch_selected_paged_gqa_direct

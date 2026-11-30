@@ -664,6 +664,7 @@ def _score_representatives_tiled_kernel(
     TILE_ROWS: tl.constexpr,
     BLOCK_G: tl.constexpr,
     GROUP_TILES: tl.constexpr,
+    SKIP_WITHIN_BUDGET: tl.constexpr = False,
 ):
     # One tensor-core product scores a tile of groups for a tile of query rows,
     # so each key tile is read once per row tile instead of once per row.
@@ -708,7 +709,10 @@ def _score_representatives_tiled_kernel(
     first_local = tl.program_id(1) * (BLOCK_G * GROUP_TILES)
     # Selection reads only each row's first merge_lengths columns, so groups
     # past a row's eligible count are neither scored nor stored.
-    remaining = row_mask & (chunk_eligible > first_local)
+    if SKIP_WITHIN_BUDGET:
+        remaining = row_mask & (eligible > GROUP_BUDGET) & (chunk_eligible > first_local)
+    else:
+        remaining = row_mask & (chunk_eligible > first_local)
     if tl.max(remaining.to(tl.int32), axis=0) == 0:
         return
     dims = tl.arange(0, BLOCK_D)
@@ -1294,6 +1298,7 @@ def launch_score_representatives(
     group_offset: int,
     group_count: int,
     caps,
+    skip_within_budget: bool = False,
 ) -> None:
     rows = int(prepared_query.shape[0])
     block_g = 32
@@ -1355,6 +1360,7 @@ def launch_score_representatives_tiled(
     group_offset: int,
     group_count: int,
     caps,
+    skip_within_budget: bool = False,
 ) -> None:
     rows = int(prepared_query.shape[0])
     context = _support_launch_context.get()
@@ -1398,6 +1404,7 @@ def launch_score_representatives_tiled(
                 TILE_ROWS=tile_rows,
                 BLOCK_G=block_g,
                 GROUP_TILES=group_tiles,
+                SKIP_WITHIN_BUDGET=bool(skip_within_budget),
                 num_warps=warps,
             )
         if selected and not compiling:
@@ -1500,6 +1507,7 @@ def launch_stabilize_topk(
     group_offset: int,
     group_budget: int,
     radix_topk_values: torch.Tensor | None = None,
+    indices_only: bool = False,
 ) -> None:
     """Make threshold ties exact and stable by retaining lower group IDs."""
     rows = int(scores.shape[0])
@@ -1510,7 +1518,7 @@ def launch_stabilize_topk(
     prepared = None
     if context is not None and not context[1]:
         prepared = context[0]["stable_selection"]
-    direct_write = int(group_offset) == 0
+    direct_write = bool(indices_only) and int(group_offset) == 0
     raw = launch_stable_selection(
         scores=scores,
         merge_lengths=merge_lengths,
@@ -1522,6 +1530,8 @@ def launch_stabilize_topk(
         group_offset=group_offset,
         group_budget=group_budget,
         prepared=prepared,
+        input_order=direct_write,
+        indices_only=direct_write,
     )
     if context is not None and context[1]:
         context[0]["stable_selection"] = raw

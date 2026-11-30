@@ -252,6 +252,7 @@ class Caps:
     cp_kv_cache_interleave_size: int = 1
     attention_splits: int = 0
     score_workspace_bytes: int | None = None
+    populate_selected_positions: bool = True
 
     def __post_init__(self) -> None:
         _validate_attention_splits(self.attention_splits)
@@ -755,6 +756,9 @@ class Binding:
     draft_selection: DraftSelectionState | None = None
     _draft_work_positions: torch.Tensor | None = None
     _record_draft_enabled: bool = True
+    out_nvfp4_val: torch.Tensor | None = None
+    out_nvfp4_scale: torch.Tensor | None = None
+    out_nvfp4_gscale: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -1574,6 +1578,7 @@ def compile_qsa(
                 cp_kv_cache_interleave_size=caps.cp_kv_cache_interleave_size,
                 attention_splits=caps.attention_splits,
                 programs=SimpleNamespace(support=support, sparse=sparse),
+                populate_selected_positions=caps.populate_selected_positions,
             )
         if not support:
             raise RuntimeError("QSA support compilation produced no native programs")
@@ -1963,6 +1968,9 @@ def _bind_materialized(
     selection_stream: torch.cuda.Stream | None = None,
     selection_done: torch.cuda.Event | None = None,
     draft_selection: DraftSelectionState | None = None,
+    out_nvfp4_val: torch.Tensor | None = None,
+    out_nvfp4_scale: torch.Tensor | None = None,
+    out_nvfp4_gscale: torch.Tensor | None = None,
 ) -> Binding:
     """Private binding for a session materialized state."""
     caps = state.caps
@@ -2405,6 +2413,9 @@ def _bind_materialized(
         partial_output=partial_output,
         partial_lse=partial_lse,
         output_lse=output_lse,
+        out_nvfp4_val=out_nvfp4_val,
+        out_nvfp4_scale=out_nvfp4_scale,
+        out_nvfp4_gscale=out_nvfp4_gscale,
     )
 
 
@@ -2484,6 +2495,11 @@ def _qsa_decode_impl(
     attention_splits: int = 0,
     programs: QsaPrograms | None = None,
     cache_only: bool = False,
+    populate_selected_positions: bool = True,
+    output_gate: torch.Tensor | None = None,
+    out_nvfp4_val: torch.Tensor | None = None,
+    out_nvfp4_scale: torch.Tensor | None = None,
+    out_nvfp4_gscale: torch.Tensor | None = None,
 ) -> None:
     """Launch selector state updates, optionally followed by sparse attention."""
     rows = int(index_query.shape[0])
@@ -2721,6 +2737,25 @@ def _qsa_decode_impl(
             caps=caps,
             _prepared=None if programs is None else programs.support,
         )
+        skip_expand = (
+            not populate_selected_positions
+            and query is not None
+            and int(caps.dcp_size) == 1
+            and int(caps.max_batch) == 1
+            and not caps.attention_splits
+            and int(caps.compress_ratio) == 4
+            and main_k_cache.dtype == torch.float8_e4m3fn
+            and int(caps.max_seq_len) <= 262144
+            and chunk_rows >= 64
+            and chunk_rows % 4 == 0
+            and int(caps.head_dim) == 256
+            and (int(caps.q_heads) // int(caps.kv_heads)) <= 16
+        )
+        single_chunk_dcp1 = int(num_score_chunks) == 1 and int(caps.dcp_size) == 1
+        from ._kernels import _support_launch_context
+        _sctx = _support_launch_context.get()
+        _compiling_support = _sctx is not None and _sctx[1]
+        skip_stabilize = skip_expand and single_chunk_dcp1
         for score_chunk in range(int(num_score_chunks)):
             group_offset = score_chunk * int(score_chunk_groups)
             group_count = min(
@@ -2748,6 +2783,7 @@ def _qsa_decode_impl(
                 group_offset=group_offset,
                 group_count=group_count,
                 caps=caps,
+                skip_within_budget=single_chunk_dcp1,
                 _prepared=None if programs is None else programs.support,
             )
             launch_topk_groups(
@@ -2758,28 +2794,30 @@ def _qsa_decode_impl(
                 group_budget=group_budget,
                 _prepared=None if programs is None else programs.support,
             )
-            launch_stabilize_topk(
-                scores=chunk_scores,
-                merge_lengths=chunk_merge_lengths,
-                prior_ids=chunk_topk_ids,
-                eligible_counts=chunk_eligible,
-                topk_values=chunk_topk_values,
-                topk_group_ids=chunk_topk_ids,
-                tie_counts=chunk_tie_counts,
-                greater_counts=chunk_greater_counts,
-                stable_values=chunk_stable_values,
-                stable_ids=chunk_stable_ids,
-                thresholds=chunk_thresholds,
-                greater_totals=chunk_greater_totals,
-                group_offset=group_offset,
-                group_budget=group_budget,
-                radix_topk_values=chunk_topk_values_b,
-                _prepared=None if programs is None else programs.support,
-            )
-        final_ids = chunk_topk_ids
+            if (not skip_stabilize) or _compiling_support:
+                launch_stabilize_topk(
+                    scores=chunk_scores,
+                    merge_lengths=chunk_merge_lengths,
+                    prior_ids=chunk_topk_ids,
+                    eligible_counts=chunk_eligible,
+                    topk_values=chunk_topk_values,
+                    topk_group_ids=chunk_topk_ids,
+                    tie_counts=chunk_tie_counts,
+                    greater_counts=chunk_greater_counts,
+                    stable_values=chunk_stable_values,
+                    stable_ids=chunk_stable_ids,
+                    thresholds=chunk_thresholds,
+                    greater_totals=chunk_greater_totals,
+                    group_offset=group_offset,
+                    group_budget=group_budget,
+                    radix_topk_values=chunk_topk_values_b,
+                    indices_only=single_chunk_dcp1,
+                    _prepared=None if programs is None else programs.support,
+                )
+        final_ids = chunk_topk_ids_b if skip_stabilize else chunk_topk_ids
 
         selected = selected_positions[row_slice]
-        if int(caps.dcp_size) == 1:
+        if int(caps.dcp_size) == 1 and not skip_expand:
             launch_expand_selected_groups(
                 topk_group_ids=final_ids,
                 eligible_counts=chunk_eligible,
@@ -2820,6 +2858,28 @@ def _qsa_decode_impl(
                 split_lse = partial_lse_storage[: count * splits].view(
                     count, splits, q_heads
                 )
+            attn_gate = None
+            attn_nv_val = None
+            attn_nv_sc = None
+            attn_nv_gs = None
+            if (
+                skip_expand
+                and output_gate is not None
+                and out_nvfp4_val is not None
+                and out_nvfp4_scale is not None
+                and out_nvfp4_gscale is not None
+                and (row_offset + attention_start) % 128 == 0
+                and count % 128 == 0
+            ):
+                attn_gate = output_gate[attention_slice]
+                attn_nv_val = out_nvfp4_val[attention_slice]
+                total_k_tiles = (q_heads * head_dim) // 64
+                tile_start = (row_offset + attention_start) // 128
+                tile_end = (row_offset + attention_start + count) // 128
+                attn_nv_sc = out_nvfp4_scale[
+                    tile_start * total_k_tiles * 512 : tile_end * total_k_tiles * 512
+                ]
+                attn_nv_gs = out_nvfp4_gscale
             launch_sparse_paged_gqa(
                 query=query[attention_slice],
                 key_cache=main_k_cache,
@@ -2836,6 +2896,7 @@ def _qsa_decode_impl(
                     if int(caps.dcp_size) > 1
                     else None
                 ),
+                output_gate=attn_gate,
                 partial_output=split_output,
                 partial_lse=split_lse,
                 softmax_scale=1.0 / math.sqrt(head_dim),
@@ -2843,6 +2904,24 @@ def _qsa_decode_impl(
                 splits=splits,
                 direct_kv_warps=int(sparse_gqa_direct_kv_warps),
                 dense_prefix_limit=int(caps.budget) if int(caps.dcp_size) == 1 else 0,
+                topk_group_ids=(
+                    final_ids[attention_start : attention_start + count]
+                    if int(caps.dcp_size) == 1
+                    and not caps.attention_splits
+                    and int(caps.compress_ratio) == 4
+                    else None
+                ),
+                union_workspace=(
+                    chunk_scores
+                    if int(caps.dcp_size) == 1
+                    and not caps.attention_splits
+                    and int(caps.compress_ratio) == 4
+                    else None
+                ),
+                out_nvfp4_val=attn_nv_val,
+                out_nvfp4_scale=attn_nv_sc,
+                out_nvfp4_gscale=attn_nv_gs,
+                skip_fallback=skip_expand,
                 _prepared=None if programs is None else programs.sparse,
             )
 
@@ -3042,6 +3121,7 @@ def _qsa_decode_op(
         attention_splits=state.caps.attention_splits,
         programs=state.programs,
         cache_only=cache_only,
+        populate_selected_positions=state.caps.populate_selected_positions,
     )
 
 
@@ -3364,6 +3444,7 @@ def _qsa_decode_shared_op(
         attention_splits=state.caps.attention_splits,
         programs=state.programs,
         cache_only=cache_only,
+        populate_selected_positions=state.caps.populate_selected_positions,
     )
 
 
@@ -3447,6 +3528,7 @@ def _run(
     selection_only: bool = False,
     programs: QsaPrograms | None = None,
     cache_only: bool = False,
+    output_gate: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Validate a complete transaction and launch its combined or selector stage."""
     if not isinstance(binding, Binding):
@@ -3581,7 +3663,10 @@ def _run(
             ),
         )
 
-    if programs is not None:
+    if programs is not None or (
+        binding.out_nvfp4_val is not None and not torch.compiler.is_compiling()
+    ):
+        resolved_programs = programs if programs is not None else binding.state.programs
         _qsa_decode_impl(
             query,
             index_query,
@@ -3642,8 +3727,13 @@ def _run(
             dcp_rank=caps.dcp_rank,
             cp_kv_cache_interleave_size=caps.cp_kv_cache_interleave_size,
             attention_splits=caps.attention_splits,
-            programs=programs,
+            programs=resolved_programs,
             cache_only=cache_only,
+            populate_selected_positions=caps.populate_selected_positions,
+            output_gate=output_gate,
+            out_nvfp4_val=binding.out_nvfp4_val,
+            out_nvfp4_scale=binding.out_nvfp4_scale,
+            out_nvfp4_gscale=binding.out_nvfp4_gscale,
         )
         return binding.output[:rows]
 
@@ -3793,6 +3883,7 @@ def run(
     reuse: DraftSelectionReuse | None = None,
     cache_only: bool = False,
     selection_only: bool = False,
+    output_gate: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """Run one packed QSA decode transaction after main K/V writes are enqueued.
 
@@ -4006,7 +4097,7 @@ def run(
     if stream is None:
         if index_ready is not None:
             raise ValueError("index_ready requires a binding with selection_stream")
-        result = _run(binding, **inputs)
+        result = _run(binding, **inputs, output_gate=output_gate)
         _record_draft_anchors(binding, query_positions)
         return result
     if index_ready is None:

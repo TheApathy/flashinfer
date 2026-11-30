@@ -334,8 +334,8 @@ def prepared_moe_shared_out(
     a: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
-    shared_projected: torch.Tensor,
-    shared_gate: torch.Tensor,
+    shared_projected: torch.Tensor | None,
+    shared_gate: torch.Tensor | None,
     output: torch.Tensor,
     scratch: torch.Tensor,
     scale_inputs: list[torch.Tensor],
@@ -349,6 +349,9 @@ def prepared_moe_shared_out(
     output_expert_map: torch.Tensor | None,
     scales_expanded: bool,
     a4_prefill: bool | None,
+    prequant_a_values: torch.Tensor | None = None,
+    prequant_a_scales: torch.Tensor | None = None,
+    output_initialized: bool = False,
 ) -> None:
     state = require_prepared(plan_from_handle(plan_handle), "moe.decode", a.device)
     binding = state.bind(
@@ -372,6 +375,9 @@ def prepared_moe_shared_out(
         _bind_scale_buffers(binding, scale_storage or scale_inputs),
         shared_projected=shared_projected,
         shared_gate=shared_gate,
+        prequant_a_values=prequant_a_values,
+        prequant_a_scales=prequant_a_scales,
+        output_initialized=output_initialized,
     )
     state.run(binding)
 
@@ -396,8 +402,27 @@ def _fake_shared(
     output_expert_map,
     scales_expanded,
     a4_prefill,
+    prequant_a_values=None,
+    prequant_a_scales=None,
+    output_initialized=False,
 ) -> None:
     pass
+
+
+def supports_a4_prequant(plan, tokens: int) -> bool:
+    """Return True if the prepared MoE plan runs single-term A4 prefill accepting pre-quantized x_q/x_sf."""
+    prepared = getattr(plan, "_prepared", None)
+    state = getattr(prepared, "state", None)
+    if state is None:
+        return False
+    variant = state.for_tokens(int(tokens)) if hasattr(state, "for_tokens") else state
+    w4a16 = getattr(variant, "w4a16_launches", None)
+    a4 = getattr(w4a16, "a4_prefill", None) if w4a16 is not None else None
+    return bool(
+        a4 is not None
+        and int(getattr(a4, "terms", 0)) == 1
+        and int(tokens) <= int(a4.tokens)
+    )
 
 
 def supports_a4_init_shared(plan, tokens: int) -> bool:

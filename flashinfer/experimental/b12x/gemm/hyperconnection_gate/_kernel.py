@@ -1,7 +1,5 @@
 """Tensor-core projection with BF16 gate rounding and stream reduction."""
 
-import math
-
 import triton
 import triton.language as tl
 from b12x.gemm.blockscaled._quantize import _pack_e2m1x2, _scale_offset
@@ -121,8 +119,10 @@ def scaled_silu_fp8_and_inj(
         inj_offs = tl.arange(0, S)
         inj_vals = tl.load(p_row + R + inj_offs)
         tl.store(next_injection + row * S + inj_offs, inj_vals)
-    x = tl.load(p_row + offs, mask=mask, other=0.0).to(tl.float32)
-    b = x * tl.sigmoid(x) * (1.0 / math.sqrt(R))
+    x = (
+        tl.load(p_row + offs, mask=mask, other=0.0).to(tl.float32) * (1.0 / S)
+    ).to(tl.bfloat16).to(tl.float32)
+    b = (x * tl.sigmoid(x)).to(tl.bfloat16).to(tl.float32)
     rmax = tl.maximum(tl.max(tl.abs(b), axis=0), 1e-6)
     b_scale = rmax * (1.0 / 448.0)
     b_fp8 = (b * (1.0 / b_scale)).to(tl.float8e4nv)
@@ -242,6 +242,9 @@ def projection_gate_fp8_nvfp4norm(
     out_q_u8,
     out_sf_u8,
     out_gscale,
+    out_a4_q_u8,
+    out_a4_sf_u8,
+    a4_gscale,
     rows,
     row_offset,
     H: tl.constexpr,
@@ -253,6 +256,8 @@ def projection_gate_fp8_nvfp4norm(
     NORM_INV_GSCALE: tl.constexpr,
     EMIT_NVFP4: tl.constexpr,
     GROUP_M: tl.constexpr = 8,
+    WRITE_BF16: tl.constexpr = True,
+    EMIT_A4: tl.constexpr = False,
 ):
     num_pid_m = tl.cdiv(rows.to(tl.int64), BM)
     num_pid_h = tl.cdiv(H, BH)
@@ -326,13 +331,14 @@ def projection_gate_fp8_nvfp4norm(
     sum_hi = tl.sum(p_hi, axis=1) * (1.0 / S)
 
     out_bf = tl.join(sum_lo, sum_hi).reshape((BM, BH)).to(tl.bfloat16)
-    output_h = pid_h * BH + tl.arange(0, BH)
-    tl.store(
-        out_bf16 + m[:, None] * H + output_h[None, :],
-        out_bf,
-        mask=m_mask[:, None] & (output_h[None, :] < H),
-        eviction_policy="evict_first",
-    )
+    if WRITE_BF16:
+        output_h = pid_h * BH + tl.arange(0, BH)
+        tl.store(
+            out_bf16 + m[:, None] * H + output_h[None, :],
+            out_bf,
+            mask=m_mask[:, None] & (output_h[None, :] < H),
+            eviction_policy="evict_first",
+        )
 
     if EMIT_NVFP4:
         lo_g = out_bf.to(tl.float32).reshape((BM, BH // 16, 8, 2))
@@ -359,4 +365,32 @@ def projection_gate_fp8_nvfp4norm(
             ),
             sf_b,
             mask=m_mask[:, None] & (out_grp[None, :] < (H // 16)),
+        )
+
+    if EMIT_A4:
+        x_4d = out_bf.to(tl.float32).reshape((BM, BH // 16, 2, 8)).permute(0, 1, 3, 2)
+        a4_lo, a4_hi = tl.split(x_4d)
+        amax_a4 = tl.max(tl.maximum(tl.abs(a4_lo), tl.abs(a4_hi)), axis=2)
+        g_a4 = tl.load(a4_gscale)
+        sf_a4 = tl.minimum(tl.div_rn(amax_a4 * g_a4, 6.0), 448.0).to(tl.float8e4nv)
+        eff_a4 = tl.div_rn(sf_a4.to(tl.float32), g_a4)
+        inv_a4 = tl.where(eff_a4 == 0.0, 0.0, tl.div_rn(1.0, eff_a4))
+        p_u8 = _pack_e2m1x2(a4_lo * inv_a4[:, :, None], a4_hi * inv_a4[:, :, None])
+        p_perm = (
+            p_u8.reshape((BM, 2, 2, 2, 4))
+            .permute(0, 2, 3, 1, 4)
+            .reshape((BM, BH // 2))
+        )
+        a4_row = (row_offset + m).to(tl.int64)
+        a4_q_col = pid_h * (BH // 2) + tl.arange(0, BH // 2).to(tl.int64)
+        tl.store(
+            out_a4_q_u8 + a4_row[:, None] * (H // 2) + a4_q_col[None, :],
+            p_perm,
+            mask=m_mask[:, None] & (a4_q_col[None, :] < (H // 2)),
+        )
+        a4_sf_col = pid_h * (BH // 16) + tl.arange(0, BH // 16).to(tl.int64)
+        tl.store(
+            out_a4_sf_u8 + a4_row[:, None] * (H // 16) + a4_sf_col[None, :],
+            sf_a4.to(tl.uint8, bitcast=True),
+            mask=m_mask[:, None] & (a4_sf_col[None, :] < (H // 16)),
         )

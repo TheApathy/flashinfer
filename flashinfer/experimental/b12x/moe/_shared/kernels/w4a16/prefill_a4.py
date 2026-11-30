@@ -2374,8 +2374,8 @@ def a4_fused_sum_bf16_slice_tiles(
     Each 256-column BF16 slice is half the footprint of FP32 and eliminates the
     intermediate scratch buffer and cast pass via ``red.v4.bf16x2.add.noftz``.
     A full-width single wave is used when the BF16 output fits in half of L2;
-    when L2/3 holds only one tile, a 2-tile slice is promoted if it stays within
-    2/3 of L2 so full-K SMEM activation reuse halves routed activation reads.
+    otherwise each wave stays within one-third of L2 so BF16x8 atomic reductions
+    remain L2-resident alongside expert weight reuse.
     """
     if (
         l2_cache_bytes <= 0
@@ -2390,8 +2390,6 @@ def a4_fused_sum_bf16_slice_tiles(
     if full_bytes <= int(l2_cache_bytes) // 2:
         return n_tiles
     max_tiles = (int(l2_cache_bytes) // 3) // tile_bytes
-    if max_tiles == 1 and n_tiles >= 2 and (tile_bytes * 2) <= (int(l2_cache_bytes) * 2) // 3:
-        max_tiles = 2
     if max_tiles >= 1:
         return min(max_tiles, n_tiles)
     return None
@@ -2817,6 +2815,9 @@ def run_w4a16_a4_prefill(
     prefill_sum_accum: torch.Tensor | None = None,
     shared_projected: torch.Tensor | None = None,
     shared_gate: torch.Tensor | None = None,
+    prequant_a4_q: torch.Tensor | None = None,
+    prequant_a4_sf: torch.Tensor | None = None,
+    output_initialized: bool = False,
 ) -> torch.Tensor:
     """Route pack (128) -> NVFP4 quant -> A4 FC1 -> A4 FC2 -> FP32-weighted top-k sum.
 
@@ -2888,16 +2889,26 @@ def run_w4a16_a4_prefill(
     s13 = prepared.w13_scale.view(torch.uint8)
     s2 = prepared.w2_scale.view(torch.uint8)
     u32 = cutlass.Uint32
-    launches.quant(
-        ptr(cutlass.BFloat16, a),
-        ptr(cutlass.Float32, a1, 4),
-        ptr(u32, x_q),
-        ptr(u32, x_sf, 4),
-        ptr(u32, x_q2),
-        ptr(u32, x_sf2, 4),
-        Int32(tokens),
-        stream,
-    )
+    if (
+        launches.terms == 1
+        and prequant_a4_q is not None
+        and prequant_a4_sf is not None
+    ):
+        x_q = prequant_a4_q.view(-1).view(torch.int32)
+        x_sf = prequant_a4_sf.view(-1).view(torch.int32)
+        x_q2 = x_q
+        x_sf2 = x_sf
+    else:
+        launches.quant(
+            ptr(cutlass.BFloat16, a),
+            ptr(cutlass.Float32, a1, 4),
+            ptr(u32, x_q),
+            ptr(u32, x_sf, 4),
+            ptr(u32, x_q2),
+            ptr(u32, x_sf2, 4),
+            Int32(tokens),
+            stream,
+        )
     launches.fc1(
         ptr(u32, x_q),
         ptr(u32, x_sf, 4),
@@ -2927,7 +2938,8 @@ def run_w4a16_a4_prefill(
     )
     if launches.fused_sum and launches.fused_sum_dtype == "bf16":
         use_init_shared = (
-            shared_projected is not None
+            not output_initialized
+            and shared_projected is not None
             and shared_gate is not None
             and launches.init_shared is not None
         )
@@ -2947,7 +2959,7 @@ def run_w4a16_a4_prefill(
                     Int32(gate_stride),
                     stream,
                 )
-            else:
+            elif not output_initialized:
                 launches.zero_accum(
                     ptr(cutlass.BFloat16, output),
                     Int32(tokens),
