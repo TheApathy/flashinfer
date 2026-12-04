@@ -980,12 +980,12 @@ class FusedConvGdnNormCute:
                             kf2 = _bf16_round(kf2); kf3 = _bf16_round(kf3)
                             vf0 = _bf16_round(vf0); vf1 = _bf16_round(vf1)
                             vf2 = _bf16_round(vf2); vf3 = _bf16_round(vf3)
-                        qf0 = _bf16_round(_silu_f32(qf0)); qf1 = _bf16_round(_silu_f32(qf1))
-                        qf2 = _bf16_round(_silu_f32(qf2)); qf3 = _bf16_round(_silu_f32(qf3))
-                        kf0 = _bf16_round(_silu_f32(kf0)); kf1 = _bf16_round(_silu_f32(kf1))
-                        kf2 = _bf16_round(_silu_f32(kf2)); kf3 = _bf16_round(_silu_f32(kf3))
-                        vf0 = _bf16_round(_silu_f32(vf0)); vf1 = _bf16_round(_silu_f32(vf1))
-                        vf2 = _bf16_round(_silu_f32(vf2)); vf3 = _bf16_round(_silu_f32(vf3))
+                        qf0 = _silu_f32(qf0); qf1 = _silu_f32(qf1)
+                        qf2 = _silu_f32(qf2); qf3 = _silu_f32(qf3)
+                        kf0 = _silu_f32(kf0); kf1 = _silu_f32(kf1)
+                        kf2 = _silu_f32(kf2); kf3 = _silu_f32(kf3)
+                        vf0 = _silu_f32(vf0); vf1 = _silu_f32(vf1)
+                        vf2 = _silu_f32(vf2); vf3 = _silu_f32(vf3)
                     qinv = Float32(1.0) if t_c < seq_end else Float32(0.0)
                     kinv = Float32(1.0) if t_c < seq_end else Float32(0.0)
                     if cutlass.const_expr(self.qk_l2norm):
@@ -1098,10 +1098,6 @@ class FusedConvGdnNormCute:
                 smem_L[r0 * Int32(32) + c0 + Int32(1)] = -l01
                 smem_L[r1 * Int32(32) + c0] = -l10
                 smem_L[r1 * Int32(32) + c0 + Int32(1)] = -l11
-                smem_invf[r0 * Int32(32) + c0] = Float32(1.0) if r0 == c0 else -l00
-                smem_invf[r0 * Int32(32) + c0 + Int32(1)] = Float32(1.0) if r0 == (c0 + Int32(1)) else -l01
-                smem_invf[r1 * Int32(32) + c0] = Float32(1.0) if r1 == c0 else -l10
-                smem_invf[r1 * Int32(32) + c0 + Int32(1)] = Float32(1.0) if r1 == (c0 + Int32(1)) else -l11
 
                 p00 = qk0 * _exp2_approx(gc_r0 - gc_c0) if r0 >= c0 else Float32(0.0)
                 p01 = qk1 * _exp2_approx(gc_r0 - gc_c1) if r0 >= (c0 + Int32(1)) else Float32(0.0)
@@ -1111,89 +1107,63 @@ class FusedConvGdnNormCute:
                 st_shared_u32(qk_base + (r1 * Int32(32) + c0) * Int32(2), pack_f32x2_to_bfloat2(p10, p11))
                 cute.arch.barrier()
 
-                # Exact FP32 8-warp parallel Block-16 Neumann inversion
-                for it in cutlass.range_constexpr(2):
-                    ri = blk_off + w_in_h * Int32(4) + Int32(it * 2) + n_r_sub
-                    ci = blk_off + n_c
-                    acc_p = Float32(0.0)
-                    if ri > ci + Int32(1):
-                        for k in cutlass.range_constexpr(16):
-                            ki = blk_off + Int32(k)
-                            acc_p += smem_L[ri * Int32(32) + ki] * smem_L[ki * Int32(32) + ci]
-                    smem_P[ri * Int32(32) + ci] = acc_p
+                # Exact FP32 2-warp in-register Block-16 forward substitution (0 barriers for T00 & T11!)
+                if warp < Int32(2) and lane < Int32(16):
+                    b_off = warp * Int32(16)
+                    t_col = cute.make_rmem_tensor((16,), Float32)
+                    t0_v = Float32(1.0) if lane == Int32(0) else Float32(0.0)
+                    t_col[0] = t0_v
+                    smem_invf[b_off * Int32(32) + b_off + lane] = t0_v
+                    for r_s in cutlass.range_constexpr(1, 16):
+                        acc_r = Float32(0.0)
+                        for k_s in cutlass.range_constexpr(r_s):
+                            acc_r += smem_L[(b_off + Int32(r_s)) * Int32(32) + (b_off + Int32(k_s))] * t_col[k_s]
+                        val_r = (
+                            acc_r
+                            if lane < Int32(r_s)
+                            else (Float32(1.0) if lane == Int32(r_s) else Float32(0.0))
+                        )
+                        t_col[r_s] = val_r
+                        smem_invf[(b_off + Int32(r_s)) * Int32(32) + (b_off + lane)] = val_r
                 cute.arch.barrier()
-                for it in cutlass.range_constexpr(2):
-                    ri = blk_off + w_in_h * Int32(4) + Int32(it * 2) + n_r_sub
-                    ci = blk_off + n_c
-                    acc_i = smem_invf[ri * Int32(32) + ci]
-                    if ri > ci + Int32(1):
-                        for k in cutlass.range_constexpr(16):
-                            ki = blk_off + Int32(k)
-                            acc_i += smem_invf[ri * Int32(32) + ki] * smem_P[ki * Int32(32) + ci]
-                    smem_L[ri * Int32(32) + ci] = acc_i
-                cute.arch.barrier()
-                for it in cutlass.range_constexpr(2):
-                    ri = blk_off + w_in_h * Int32(4) + Int32(it * 2) + n_r_sub
-                    ci = blk_off + n_c
-                    acc_p = Float32(0.0)
-                    if ri > ci + Int32(3):
-                        for k in cutlass.range_constexpr(16):
-                            ki = blk_off + Int32(k)
-                            acc_p += smem_P[ri * Int32(32) + ki] * smem_P[ki * Int32(32) + ci]
-                    smem_invf[ri * Int32(32) + ci] = acc_p
-                cute.arch.barrier()
-                for it in cutlass.range_constexpr(2):
-                    ri = blk_off + w_in_h * Int32(4) + Int32(it * 2) + n_r_sub
-                    ci = blk_off + n_c
-                    acc_i = smem_L[ri * Int32(32) + ci]
-                    if ri > ci + Int32(3):
-                        for k in cutlass.range_constexpr(16):
-                            ki = blk_off + Int32(k)
-                            acc_i += smem_L[ri * Int32(32) + ki] * smem_invf[ki * Int32(32) + ci]
-                    smem_P[ri * Int32(32) + ci] = acc_i
-                cute.arch.barrier()
-                for it in cutlass.range_constexpr(2):
-                    ri = blk_off + w_in_h * Int32(4) + Int32(it * 2) + n_r_sub
-                    ci = blk_off + n_c
-                    acc_p = Float32(0.0)
-                    if ri > ci + Int32(7):
-                        for k in cutlass.range_constexpr(16):
-                            ki = blk_off + Int32(k)
-                            acc_p += smem_invf[ri * Int32(32) + ki] * smem_invf[ki * Int32(32) + ci]
-                    smem_L[ri * Int32(32) + ci] = acc_p
-                cute.arch.barrier()
-                for it in cutlass.range_constexpr(2):
-                    ri = blk_off + w_in_h * Int32(4) + Int32(it * 2) + n_r_sub
-                    ci = blk_off + n_c
-                    acc_i = smem_P[ri * Int32(32) + ci]
-                    if ri > ci + Int32(7):
-                        for k in cutlass.range_constexpr(16):
-                            ki = blk_off + Int32(k)
-                            acc_i += smem_P[ri * Int32(32) + ki] * smem_L[ki * Int32(32) + ci]
-                    smem_invf[ri * Int32(32) + ci] = acc_i
-                cute.arch.barrier()
-                ri_c = Int32(16) + warp * Int32(2) + n_r_sub
+
+                # 8-warp off-diagonal P10 = (-L10) @ T00 + pack T00, 0, T11 directly to BF16 inv_base
+                r0_c = warp * Int32(2) + n_r_sub
+                ri_c = Int32(16) + r0_c
                 acc_t = Float32(0.0)
                 for k in cutlass.range_constexpr(16):
                     acc_t += smem_L[ri_c * Int32(32) + Int32(k)] * smem_invf[Int32(k * 32) + n_c]
                 smem_P[ri_c * Int32(32) + n_c] = acc_t
+                if (n_c & Int32(1)) == Int32(0):
+                    st_shared_u32(
+                        inv_base + (r0_c * Int32(32) + n_c) * Int32(2),
+                        pack_f32x2_to_bfloat2(
+                            smem_invf[r0_c * Int32(32) + n_c],
+                            smem_invf[r0_c * Int32(32) + n_c + Int32(1)],
+                        ),
+                    )
+                    st_shared_u32(
+                        inv_base + (r0_c * Int32(32) + Int32(16) + n_c) * Int32(2),
+                        Uint32(0),
+                    )
+                    st_shared_u32(
+                        inv_base + (ri_c * Int32(32) + Int32(16) + n_c) * Int32(2),
+                        pack_f32x2_to_bfloat2(
+                            smem_invf[ri_c * Int32(32) + Int32(16) + n_c],
+                            smem_invf[ri_c * Int32(32) + Int32(16) + n_c + Int32(1)],
+                        ),
+                    )
                 cute.arch.barrier()
+
+                # 8-warp T10 = T11 @ P10 + direct BF16 pack to inv_base via warp shuffle
                 acc_c = Float32(0.0)
                 for k in cutlass.range_constexpr(16):
                     acc_c += smem_invf[ri_c * Int32(32) + Int32(16 + k)] * smem_P[Int32((16 + k) * 32) + n_c]
-                smem_invf[ri_c * Int32(32) + n_c] = acc_c
-                cute.arch.barrier()
-
-                for p_i in cutlass.range_constexpr(2):
-                    pair_idx = tid + Int32(p_i * 256)
-                    r_p = pair_idx >> Int32(4)
-                    c_p = (pair_idx & Int32(15)) * Int32(2)
+                acc_c_hi = _shfl_xor_f32(acc_c, Int32(1))
+                if (n_c & Int32(1)) == Int32(0):
                     st_shared_u32(
-                        inv_base + (r_p * Int32(32) + c_p) * Int32(2),
-                        pack_f32x2_to_bfloat2(
-                            smem_invf[r_p * Int32(32) + c_p],
-                            smem_invf[r_p * Int32(32) + c_p + Int32(1)],
-                        ),
+                        inv_base + (ri_c * Int32(32) + n_c) * Int32(2),
+                        pack_f32x2_to_bfloat2(acc_c, acc_c_hi),
                     )
                 cute.arch.barrier()
 
@@ -1346,6 +1316,31 @@ class FusedConvGdnNormCute:
                         pack_f32x2_to_bfloat2(kf0, kf1),
                         pack_f32x2_to_bfloat2(kf2, kf3),
                     )
+                cute.arch.barrier()
+
+                # State Update BEFORE cp.async wait: overlaps 32 BF16 MMAs with Z[t0] + QKV[t0+32] DRAM loads!
+                dec = smem_decay[Int32(0)]
+                for nk in cutlass.range_constexpr(16):
+                    H[nk, 0] *= dec; H[nk, 1] *= dec; H[nk, 2] *= dec; H[nk, 3] *= dec
+                for ks in cutlass.range_constexpr(2):
+                    r_k = Int32(ks * 16) + lt_r
+                    c8_v = (warp * Int32(2) + lt_c8) ^ (r_k & Int32(7))
+                    va0, va2, va1, va3 = ldmatrix_m8n8x4_trans_b16(
+                        v_base + r_k * Int32(256) + c8_v * Int32(16)
+                    )
+                    for kp in cutlass.range_constexpr(8):
+                        c8_k = (Int32(kp * 2) + lt_c8) ^ (r_k & Int32(7))
+                        bk0, bk1, bk2, bk3 = ldmatrix_m8n8x4_trans_b16(
+                            k_base + r_k * Int32(256) + c8_k * Int32(16)
+                        )
+                        n0 = kp * 2
+                        n1 = kp * 2 + 1
+                        H[n0, 0], H[n0, 1], H[n0, 2], H[n0, 3] = bf16_mma_m16n8k16_f32(
+                            H[n0, 0], H[n0, 1], H[n0, 2], H[n0, 3], va0, va1, va2, va3, bk0, bk1
+                        )
+                        H[n1, 0], H[n1, 1], H[n1, 2], H[n1, 3] = bf16_mma_m16n8k16_f32(
+                            H[n1, 0], H[n1, 1], H[n1, 2], H[n1, 3], va0, va1, va2, va3, bk2, bk3
+                        )
                 _cp_async_wait_0()
                 cute.arch.barrier()
 
@@ -1416,31 +1411,6 @@ class FusedConvGdnNormCute:
                                 )
                             )
                             st_global_u32(Int64(OutScale.toint()) + sf_off, sf_u32)
-
-                # State Update: H_T = H_T * dec + V_new^T @ K_suffix
-                dec = smem_decay[Int32(0)]
-                for nk in cutlass.range_constexpr(16):
-                    H[nk, 0] *= dec; H[nk, 1] *= dec; H[nk, 2] *= dec; H[nk, 3] *= dec
-                for ks in cutlass.range_constexpr(2):
-                    r_k = Int32(ks * 16) + lt_r
-                    c8_v = (warp * Int32(2) + lt_c8) ^ (r_k & Int32(7))
-                    va0, va2, va1, va3 = ldmatrix_m8n8x4_trans_b16(
-                        v_base + r_k * Int32(256) + c8_v * Int32(16)
-                    )
-                    for kp in cutlass.range_constexpr(8):
-                        c8_k = (Int32(kp * 2) + lt_c8) ^ (r_k & Int32(7))
-                        bk0, bk1, bk2, bk3 = ldmatrix_m8n8x4_trans_b16(
-                            k_base + r_k * Int32(256) + c8_k * Int32(16)
-                        )
-                        n0 = kp * 2
-                        n1 = kp * 2 + 1
-                        H[n0, 0], H[n0, 1], H[n0, 2], H[n0, 3] = bf16_mma_m16n8k16_f32(
-                            H[n0, 0], H[n0, 1], H[n0, 2], H[n0, 3], va0, va1, va2, va3, bk0, bk1
-                        )
-                        H[n1, 0], H[n1, 1], H[n1, 2], H[n1, 3] = bf16_mma_m16n8k16_f32(
-                            H[n1, 0], H[n1, 1], H[n1, 2], H[n1, 3], va0, va1, va2, va3, bk2, bk3
-                        )
-                cute.arch.barrier()
                 t0 += Int32(32)
 
         # Write final 3-tap conv history back to ConvState[conv_slot, chan, 0..2]
@@ -1580,7 +1550,7 @@ def _get_fused_kernel(
             Int64(1),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "sequence.gdn_prefill.fused_conv_gdn_norm_nvfp4", 5, compile_key
+                "sequence.gdn_prefill.fused_conv_gdn_norm_nvfp4", 7, compile_key
             ),
         )
         _CACHE[key] = raw

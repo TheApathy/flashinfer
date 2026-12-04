@@ -2535,6 +2535,7 @@ def _compile_a4_kernels(
                     top_k=topk,
                     stages=phase_stages,
                     fast_math=fast_math,
+                    fast_quant=fast_math,
                     terms=terms,
                     warps=phase_warps,
                     swiglu_limit=swiglu_limit,
@@ -2570,7 +2571,7 @@ def _compile_a4_kernels(
                 Int32(1),
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
-                    f"moe.w4a16.a4_prefill.{phase}", 10, key
+                    f"moe.w4a16.a4_prefill.{phase}", 11, key
                 ),
             )
         )

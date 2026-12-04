@@ -296,8 +296,8 @@ def projection_gate_fp8_nvfp4norm(
     s_sc = tl.load(source_scale + m, mask=m_mask, other=0.0)
     w_sc = tl.load(weight_scale + n, mask=(h < H), other=0.0)
     gate = tl.sigmoid(acc * (s_sc[:, None] * w_sc[None, :])).to(tl.bfloat16).to(tl.float32)
-    gate_4d = gate.reshape((BM, S, BH // 2, 2))
-    g_lo, g_hi = tl.split(gate_4d)
+    gate_5d = gate.reshape((BM, S, BH // 16, 8, 2))
+    g_lo, g_hi = tl.split(gate_5d)
 
     s_idx = tl.arange(0, S).to(tl.int64)
     b_col = pid_h * (BH // 2) + tl.arange(0, BH // 2).to(tl.int64)
@@ -313,8 +313,10 @@ def projection_gate_fp8_nvfp4norm(
         eviction_policy="evict_first",
     )
     v_lo, v_hi = _e2m1x2_to_f32_pair(b_u8)
+    v_lo = v_lo.reshape((BM, S, BH // 16, 8))
+    v_hi = v_hi.reshape((BM, S, BH // 16, 8))
 
-    g_col = (pid_h * (BH // 16) + (tl.arange(0, BH // 2) // 8)).to(tl.int32)
+    g_col = (pid_h * (BH // 16) + tl.arange(0, BH // 16)).to(tl.int32)
     grp = s_idx[None, :, None].to(tl.int32) * (H // 16) + g_col[None, None, :]
     m_i32 = m.to(tl.int32)[:, None, None]
     sf_off = _scale_offset(m_i32, grp, S * H // 16)
@@ -325,10 +327,10 @@ def projection_gate_fp8_nvfp4norm(
         * NORM_INV_GSCALE
     )
 
-    p_lo = g_lo * v_lo * sf_f
-    p_hi = g_hi * v_hi * sf_f
-    sum_lo = tl.sum(p_lo, axis=1) * (1.0 / S)
-    sum_hi = tl.sum(p_hi, axis=1) * (1.0 / S)
+    p_lo = g_lo * v_lo * sf_f[:, :, :, None]
+    p_hi = g_hi * v_hi * sf_f[:, :, :, None]
+    sum_lo = tl.sum(p_lo, axis=1).reshape((BM, BH // 2)) * (1.0 / S)
+    sum_hi = tl.sum(p_hi, axis=1).reshape((BM, BH // 2)) * (1.0 / S)
 
     out_bf = tl.join(sum_lo, sum_hi).reshape((BM, BH)).to(tl.bfloat16)
     if WRITE_BF16:
@@ -340,12 +342,16 @@ def projection_gate_fp8_nvfp4norm(
             eviction_policy="evict_first",
         )
 
-    if EMIT_NVFP4:
-        lo_g = out_bf.to(tl.float32).reshape((BM, BH // 16, 8, 2))
+    out_f32 = out_bf.to(tl.float32)
+    amax_shared = tl.zeros((BM, BH // 16), dtype=tl.float32)
+    if EMIT_NVFP4 or EMIT_A4:
+        lo_g = out_f32.reshape((BM, BH // 16, 8, 2))
         x_lo, x_hi = tl.split(lo_g)
-        amax = tl.max(tl.maximum(tl.abs(x_lo), tl.abs(x_hi)), axis=2)
+        amax_shared = tl.max(tl.maximum(tl.abs(x_lo), tl.abs(x_hi)), axis=2)
+
+    if EMIT_NVFP4:
         g = tl.load(out_gscale)
-        sf = (amax * (1.0 / 6.0) * g).to(tl.float8e4nv)
+        sf = (amax_shared * (1.0 / 6.0) * g).to(tl.float8e4nv)
         eff = sf.to(tl.float32) * tl.div_rn(1.0, g)
         inv = tl.where(eff == 0.0, 0.0, tl.div_rn(1.0, eff))
         packed = _pack_e2m1x2(x_lo * inv[:, :, None], x_hi * inv[:, :, None])
@@ -368,11 +374,10 @@ def projection_gate_fp8_nvfp4norm(
         )
 
     if EMIT_A4:
-        x_4d = out_bf.to(tl.float32).reshape((BM, BH // 16, 2, 8)).permute(0, 1, 3, 2)
+        x_4d = out_f32.reshape((BM, BH // 16, 2, 8)).permute(0, 1, 3, 2)
         a4_lo, a4_hi = tl.split(x_4d)
-        amax_a4 = tl.max(tl.maximum(tl.abs(a4_lo), tl.abs(a4_hi)), axis=2)
         g_a4 = tl.load(a4_gscale)
-        sf_a4 = tl.minimum(tl.div_rn(amax_a4 * g_a4, 6.0), 448.0).to(tl.float8e4nv)
+        sf_a4 = tl.minimum(tl.div_rn(amax_shared * g_a4, 6.0), 448.0).to(tl.float8e4nv)
         eff_a4 = tl.div_rn(sf_a4.to(tl.float32), g_a4)
         inv_a4 = tl.where(eff_a4 == 0.0, 0.0, tl.div_rn(1.0, eff_a4))
         p_u8 = _pack_e2m1x2(a4_lo * inv_a4[:, :, None], a4_hi * inv_a4[:, :, None])
